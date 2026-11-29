@@ -24,6 +24,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
@@ -4479,11 +4480,15 @@ describe("parseAgentSessionTranscript", () => {
         readonly model?: string | null;
         readonly parentId?: string | null;
         readonly archived?: number | null;
+        // Set for a session forked from another, in a database built with `forks`.
+        readonly forkOf?: string | null;
         readonly timeUpdated: number;
         // A message's kind is its own column, and its data holds everything else, as OpenCode 2 keeps them.
         readonly messages: ReadonlyArray<{ readonly type: string; readonly data: unknown }>;
       }>;
       readonly legacy?: boolean;
+      // Adds the columns OpenCode 2 uses to record a fork, which its first databases lacked.
+      readonly forks?: boolean;
     }) {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -4502,14 +4507,19 @@ describe("parseAgentSessionTranscript", () => {
           }
           database.exec(
             `CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, model TEXT,
-               parent_id TEXT, time_archived INTEGER, time_created INTEGER, time_updated INTEGER)`,
+               parent_id TEXT, time_archived INTEGER, time_created INTEGER, time_updated INTEGER${
+                 input.forks ? ", fork_session_id TEXT, fork_boundary TEXT" : ""
+               })`,
           );
           database.exec(
             `CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
                time_created INTEGER, time_updated INTEGER, data TEXT)`,
           );
           const session = database.prepare(
-            "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            input.forks
+              ? `INSERT INTO session_v2 (id, directory, title, model, parent_id, time_archived,
+                   time_created, time_updated, fork_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              : "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           );
           const message = database.prepare(
             "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -4526,6 +4536,7 @@ describe("parseAgentSessionTranscript", () => {
               entry.archived ?? null,
               entry.timeUpdated - 60_000,
               entry.timeUpdated,
+              ...(input.forks ? [entry.forkOf ?? null] : []),
             );
             for (const [seq, item] of entry.messages.entries()) {
               message.run(
@@ -5083,12 +5094,24 @@ describe("parseAgentSessionTranscript", () => {
           },
         ],
       });
+      const logs: Array<{ readonly level: string; readonly message: string }> = [];
+      const logger = Logger.make(({ logLevel, message }) => {
+        logs.push({
+          level: String(logLevel),
+          message: String(Array.isArray(message) ? message[0] : message),
+        });
+      });
       const scan = yield* runScan({
         claudeHomePath,
         codexHomePath,
         providerInstances: openCodeInstanceWith(dataHome, [["OPENCODE_DB", ":memory:"]]),
-      });
+      }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
       expect(scan.candidates).toEqual([]);
+      expect(
+        logs.filter(
+          (log) => log.message === "OpenCode executable did not report its session database",
+        ),
+      ).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -5149,6 +5172,314 @@ describe("parseAgentSessionTranscript", () => {
         },
       });
       expect(unreadable.candidates).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("imports an OpenCode session forked from another as its own conversation", () =>
+    Effect.gen(function* () {
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+      const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+      const workspace = yield* makeTempDir("t3code-workspace-");
+      const dataHome = yield* makeTempDir("t3code-opencode-home-");
+      const at = nowMs - 60 * 60 * 1000;
+      // A fork copies the messages before its fork point under its own id, then goes its own way.
+      const copied = [{ type: "user", data: { text: "Original prompt" } }];
+      yield* writeOpenCodeDatabase({
+        dataHome,
+        forks: true,
+        sessions: [
+          { id: "ses_original", directory: workspace, timeUpdated: at, messages: copied },
+          // The newer of the two, so it is listed first.
+          {
+            id: "ses_fork",
+            directory: workspace,
+            forkOf: "ses_original",
+            timeUpdated: at + 1000,
+            messages: [...copied, { type: "user", data: { text: "The fork's own prompt" } }],
+          },
+        ],
+      });
+
+      // A fork is a conversation of its own, as OpenCode lists it, with the messages it copied
+      // and the ones of its own. Work done in a fork is not hidden with it.
+      const threads = yield* runRecentThreads({
+        claudeHomePath,
+        codexHomePath,
+        workspaceRoot: workspace,
+        providerInstances: openCodeInstance(dataHome),
+      });
+      expect(
+        threads.map((thread) => [
+          thread.providerSessionId,
+          thread.messages.map((message) => message.text),
+        ]),
+      ).toEqual([
+        ["ses_fork", ["Original prompt", "The fork's own prompt"]],
+        ["ses_original", ["Original prompt"]],
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "uses the database OPENCODE_DB names, and says so, when the executable cannot report one",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const workspace = yield* makeTempDir("t3code-workspace-");
+        const dataHome = yield* makeTempDir("t3code-opencode-home-");
+        const at = nowMs - 60 * 60 * 1000;
+        yield* writeOpenCodeDatabase({
+          dataHome,
+          file: "named.db",
+          sessions: [
+            {
+              id: "ses_named",
+              directory: workspace,
+              timeUpdated: at,
+              messages: [{ type: "user", data: { text: "Named prompt" } }],
+            },
+          ],
+        });
+        // The default database sits beside it. It is not guessed from: only the executable knows
+        // which channel's file it opens.
+        yield* writeOpenCodeDatabase({
+          dataHome,
+          sessions: [
+            {
+              id: "ses_default",
+              directory: workspace,
+              timeUpdated: at,
+              messages: [{ type: "user", data: { text: "Default prompt" } }],
+            },
+          ],
+        });
+        const logs: Array<{
+          readonly level: string;
+          readonly message: string;
+          readonly detail: Record<string, unknown> | undefined;
+        }> = [];
+        const logger = Logger.make(({ logLevel, message }) => {
+          // A log's message is its text followed by its structured details.
+          logs.push({
+            level: String(logLevel),
+            message: String(Array.isArray(message) ? message[0] : message),
+            detail: Array.isArray(message) ? (message[1] as Record<string, unknown>) : undefined,
+          });
+        });
+        const capture = Effect.provide(Logger.layer([logger], { mergeWithExisting: false }));
+        // A binary that is not there stands in for one whose output changed shape.
+        const id = ProviderInstanceId.make("opencode");
+        const withMissingBinary = (
+          variables: ReadonlyArray<readonly [string, string]>,
+        ): NonNullable<ScannerTestInput["providerInstances"]> => {
+          const base = openCodeInstanceWith(dataHome, variables)[id]!;
+          return {
+            [id]: { ...base, config: { binaryPath: NodePath.join(dataHome, "missing-binary") } },
+          };
+        };
+        const homesOnly = { claudeHomePath, codexHomePath };
+
+        const named = yield* runRecentThreads({
+          ...homesOnly,
+          workspaceRoot: workspace,
+          providerInstances: withMissingBinary([["OPENCODE_DB", "named.db"]]),
+        }).pipe(
+          Effect.map((threads) => threads.map((thread) => thread.providerSessionId)),
+          capture,
+        );
+        expect(named).toEqual(["ses_named"]);
+        const warnings = () =>
+          logs.filter(
+            (log) => log.message === "OpenCode executable did not report its session database",
+          );
+        expect(warnings()).toHaveLength(1);
+        expect(warnings()[0]?.level).toBe("Warn");
+
+        // With no database named, the same failure leaves the provider without history. It is
+        // still said, rather than passing for an OpenCode provider that has none.
+        logs.length = 0;
+        const scan = yield* runScan({
+          ...homesOnly,
+          providerInstances: withMissingBinary([]),
+        }).pipe(capture);
+        expect(scan.candidates).toEqual([]);
+        expect(warnings()).toHaveLength(1);
+        // The warning names the failure and the executable the system could not find.
+        expect(warnings()[0]?.detail).toMatchObject({ reason: "it could not be started" });
+        expect(String(warnings()[0]?.detail?.detail)).toContain("missing-binary");
+
+        // Leading spaces in OPENCODE_DB are preserved, and a relative OPENCODE_DATA_DIR is ignored.
+        yield* writeOpenCodeDatabase({
+          dataHome,
+          file: " spaced.db",
+          sessions: [
+            {
+              id: "ses_spaced",
+              directory: workspace,
+              timeUpdated: at,
+              messages: [{ type: "user", data: { text: "Spaced prompt" } }],
+            },
+          ],
+        });
+        logs.length = 0;
+        const spaced = yield* runRecentThreads({
+          ...homesOnly,
+          workspaceRoot: workspace,
+          providerInstances: withMissingBinary([
+            ["OPENCODE_DB", " spaced.db"],
+            ["OPENCODE_DATA_DIR", "relative-ignored"],
+          ]),
+        }).pipe(
+          Effect.map((threads) => threads.map((thread) => thread.providerSessionId)),
+          capture,
+        );
+        expect(spaced).toEqual(["ses_spaced"]);
+        expect(warnings()).toHaveLength(1);
+
+        // A relative name resolves against the XDG data directory, as OpenCode resolves it, even
+        // for an executable that exits 0 with output that is not a path. OPENCODE_DATA_DIR is not
+        // OpenCode's: set to another data home holding a database of the same name, it is ignored.
+        const customRoot = yield* makeTempDir("t3code-opencode-custom-root-");
+        const otherRoot = yield* makeTempDir("t3code-opencode-other-root-");
+        const aSession = (id: string, text: string, updatedAt: number) => ({
+          id,
+          directory: workspace,
+          timeUpdated: updatedAt,
+          messages: [{ type: "user", data: { text } }],
+        });
+        yield* writeOpenCodeDatabase({
+          dataHome: customRoot,
+          file: "custom.db",
+          sessions: [aSession("ses_custom_xdg", "Custom XDG prompt", at)],
+        });
+        yield* writeOpenCodeDatabase({
+          dataHome: otherRoot,
+          file: "custom.db",
+          sessions: [aSession("ses_other_root", "Other root prompt", at + 1000)],
+        });
+        const customDataDir = NodePath.join(customRoot, "opencode");
+        const nonPathRunner = Layer.mock(ProcessRunner.ProcessRunner)({
+          run: () =>
+            Effect.succeed({
+              stdout: "not-a-path\r\n",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            }),
+        });
+        logs.length = 0;
+        const fromXdg = yield* runRecentThreads({
+          ...homesOnly,
+          workspaceRoot: workspace,
+          processRunner: nonPathRunner,
+          providerInstances: {
+            [id]: {
+              driver: ProviderDriverKind.make("opencode"),
+              enabled: true,
+              environment: [
+                { name: "XDG_DATA_HOME", value: customRoot, sensitive: false },
+                // The session in that other database is the newer, so it would be listed first
+                // if this variable were honoured.
+                {
+                  name: "OPENCODE_DATA_DIR",
+                  value: NodePath.join(otherRoot, "opencode"),
+                  sensitive: false,
+                },
+                { name: "OPENCODE_DB", value: "custom.db", sensitive: false },
+              ],
+              config: { binaryPath: "fixture-opencode" },
+            },
+          },
+        }).pipe(
+          Effect.map((threads) => threads.map((thread) => thread.providerSessionId)),
+          capture,
+        );
+        expect(fromXdg).toEqual(["ses_custom_xdg"]);
+        expect(warnings()).toHaveLength(1);
+
+        // An absolute OPENCODE_DB path is used directly.
+        logs.length = 0;
+        const absoluteDb = NodePath.join(customDataDir, "custom.db");
+        const fromAbsolute = yield* runRecentThreads({
+          ...homesOnly,
+          workspaceRoot: workspace,
+          providerInstances: withMissingBinary([["OPENCODE_DB", absoluteDb]]),
+        }).pipe(
+          Effect.map((threads) => threads.map((thread) => thread.providerSessionId)),
+          capture,
+        );
+        expect(fromAbsolute).toEqual(["ses_custom_xdg"]);
+        expect(warnings()).toHaveLength(1);
+
+        // A non-zero exit and an output that is not a path each quote what the executable printed,
+        // and neither falls back to the default database that sits in the same directory.
+        const printed = (stdout: string, stderr: string, code: number) =>
+          Layer.mock(ProcessRunner.ProcessRunner)({
+            run: () =>
+              Effect.succeed({
+                stdout,
+                stderr,
+                code: ChildProcessSpawner.ExitCode(code),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              }),
+          });
+        const candidatesWith = (runner: Layer.Layer<ProcessRunner.ProcessRunner>) =>
+          runScan({
+            ...homesOnly,
+            processRunner: runner,
+            providerInstances: openCodeInstance(dataHome),
+          }).pipe(
+            Effect.map((scan) => scan.candidates),
+            capture,
+          );
+        logs.length = 0;
+        expect(yield* candidatesWith(printed("", 'error: unknown command "paths"\n', 1))).toEqual(
+          [],
+        );
+        expect(warnings()[0]?.detail).toMatchObject({
+          reason: "it exited with code 1",
+          detail: 'error: unknown command "paths"',
+        });
+        logs.length = 0;
+        expect(yield* candidatesWith(printed("db: /home/me/opencode.db\r\n", "", 0))).toEqual([]);
+        expect(warnings()[0]?.detail).toMatchObject({
+          reason: "its output was not a path",
+          detail: "db: /home/me/opencode.db",
+        });
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("does not warn when the executable reports an in-memory OpenCode database", () =>
+    Effect.gen(function* () {
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+      const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+      const dataHome = yield* makeTempDir("t3code-opencode-home-");
+      const messages: string[] = [];
+      const logger = Logger.make(({ message }) => {
+        messages.push(String(Array.isArray(message) ? message[0] : message));
+      });
+      const scan = yield* runScan({
+        claudeHomePath,
+        codexHomePath,
+        providerInstances: openCodeInstanceWith(dataHome, [["OPENCODE_DB", ":memory:"]]),
+      }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+      expect(scan.candidates).toEqual([]);
+      expect(messages).not.toContain("OpenCode executable did not report its session database");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

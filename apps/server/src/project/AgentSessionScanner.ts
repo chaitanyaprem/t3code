@@ -1105,6 +1105,49 @@ function parseOpenCodeMessage(
   return text.length === 0 ? null : { role: "assistant", text, createdAt, model };
 }
 
+/** The first 200 characters of what a process printed, on one line. */
+function openCodeExcerpt(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > 200 ? `${flat.slice(0, 200)}...` : flat;
+}
+
+/**
+ * Why `debug paths db` did not name a database, with what the executable printed, so the warning
+ * can be acted on without reproducing the failure.
+ */
+function openCodeLookupProblem(
+  error: ProcessRunner.ProcessRunError | null,
+  output: ProcessRunner.ProcessRunOutput | null,
+): { readonly reason: string; readonly detail?: string } {
+  if (error !== null) {
+    const cause =
+      "cause" in error && error.cause instanceof Error ? openCodeExcerpt(error.cause.message) : "";
+    const reason =
+      error._tag === "ProcessSpawnError"
+        ? "it could not be started"
+        : error._tag === "ProcessTimeoutError"
+          ? "it timed out"
+          : error._tag === "ProcessOutputLimitError"
+            ? `its ${error.stream} exceeded ${error.maxBytes} bytes`
+            : error._tag === "ProcessStdinError"
+              ? "its standard input could not be written"
+              : `its ${error.stream} could not be read`;
+    return cause.length === 0 ? { reason } : { reason, detail: cause };
+  }
+  if (output === null) return { reason: "it did not run" };
+  if (output.code === null) return { reason: "it exited without a status" };
+  if (output.code !== 0) {
+    const stderr = openCodeExcerpt(output.stderr);
+    const reason = `it exited with code ${String(output.code)}`;
+    return stderr.length === 0 ? { reason } : { reason, detail: stderr };
+  }
+  if (output.stdoutInvalidUtf8) return { reason: "its output was not valid UTF-8" };
+  const stdout = openCodeExcerpt(output.stdout);
+  return stdout.length === 0
+    ? { reason: "its output was not a path" }
+    : { reason: "its output was not a path", detail: stdout };
+}
+
 /**
  * Top-level, unarchived sessions as OpenCode 2 keeps them, newest first, up to one past the cap.
  * No message is read here: a session's last sequence comes from OpenCode's unique index on
@@ -1347,25 +1390,71 @@ export const make = Effect.gen(function* () {
     return `path:${normalizeProjectPathForComparison(realPath)}`;
   });
 
+  // The database OPENCODE_DB names, when that is an existing file. OpenCode takes the name as it
+  // stands: an absolute path as it is, anything else under its XDG data directory. It reads no
+  // other variable for this, OPENCODE_DATA_DIR included.
+  const openCodeNamedDatabase = Effect.fn("AgentSessionScanner.openCodeNamedDatabase")(function* (
+    environment: NodeJS.ProcessEnv,
+  ) {
+    const named = environment["OPENCODE_DB"];
+    // An in-memory database has no file to read; preserve spaces in real filenames.
+    if (
+      !named ||
+      named.trim().length === 0 ||
+      named.trim() === ":memory:" ||
+      /[\r\n\0]/.test(named)
+    ) {
+      return null;
+    }
+    const dataHome = environment["XDG_DATA_HOME"]?.trim();
+    const dataDirectory = path.join(
+      dataHome && path.isAbsolute(dataHome) ? dataHome : path.join(homeDir, ".local", "share"),
+      "opencode",
+    );
+    const candidate = path.isAbsolute(named) ? named : path.resolve(dataDirectory, named);
+    const stats = yield* statOption(candidate);
+    return Option.isSome(stats) && stats.value.type === "File" ? candidate : null;
+  });
+
   // An OpenCode binary knows its own channel. Another channel's sessions cannot be resumed by it.
   const openCodeDatabase = Effect.fn("AgentSessionScanner.openCodeDatabase")(function* (
     binaryPath: string,
     environment: NodeJS.ProcessEnv,
   ) {
-    const result = yield* processRunner
+    const command = expandHomePath(binaryPath, homeDir);
+    let failure: ProcessRunner.ProcessRunError | null = null;
+    const output = yield* processRunner
       .run({
-        command: expandHomePath(binaryPath, homeDir),
+        command,
         args: ["debug", "paths", "db"],
         env: environment,
         timeout: "10 seconds",
         maxOutputBytes: 32 * 1024,
       })
-      .pipe(Effect.option);
-    if (Option.isNone(result) || result.value.code !== 0 || result.value.stdoutInvalidUtf8) {
-      return null;
+      .pipe(
+        Effect.catch((error: ProcessRunner.ProcessRunError) => {
+          failure = error;
+          return Effect.succeed(null);
+        }),
+      );
+    const reported =
+      output === null || output.code !== 0 || output.stdoutInvalidUtf8
+        ? null
+        : output.stdout.replace(/\r?\n$/, "");
+    if (reported === ":memory:") return null;
+    if (reported !== null && path.isAbsolute(reported) && !/[\r\n\0]/.test(reported)) {
+      return reported;
     }
-    const databasePath = result.value.stdout.replace(/\r?\n$/, "");
-    return path.isAbsolute(databasePath) && !/[\r\n\0]/.test(databasePath) ? databasePath : null;
+    // A database the user named with OPENCODE_DB is used instead. The default file is not
+    // guessed: only the executable knows which channel's file it opens, and a conversation from
+    // another channel's file could not be continued.
+    const fallback = yield* openCodeNamedDatabase(environment);
+    yield* Effect.logWarning("OpenCode executable did not report its session database", {
+      command,
+      ...openCodeLookupProblem(failure, output),
+      fallback,
+    });
+    return fallback;
   });
 
   /** Stats a directory that may be offered as a project, or none when it is missing or excluded. */

@@ -66,11 +66,15 @@ M3 Code asks the configured OpenCode executable for its database with
 `debug paths db`, using that provider's environment. This selects the same
 file the provider uses, including a custom `OPENCODE_DB` or channel build.
 The lookup can create OpenCode's `log` and `repos` directories and write `opencode.log`.
-If the command cannot report a local file, the provider's history is skipped.
+If the command cannot report a local file, M3 Code logs a warning and reads the
+database that `OPENCODE_DB` names in that provider's environment, when that file
+exists. Otherwise the provider's history is skipped. The default file is not
+guessed, because a channel build keeps its conversations in a different one.
 Only conversations that OpenCode 2 stored are read. An OpenCode
 provider set to use an external server (**Server URL**) is not searched,
 because its conversations live on that server. A session archived in OpenCode
-after the page listed it is left out.
+after the page listed it is left out. A session forked from another is imported
+as its own conversation, with the messages it copied, as OpenCode lists it.
 
 Conversation import is best effort. M3 Code keeps the first user prompt and the
 newest remaining visible user and assistant messages, with 200 messages total.
