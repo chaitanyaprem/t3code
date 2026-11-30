@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   InferenceServerId,
   SecretProviderId,
@@ -46,6 +47,16 @@ const layerFakeHttp = (routes: Routes, seen: Array<{ url: string; auth: string |
                 }),
               );
         }
+        if (typeof route === "object" && route !== null && "transportError" in route) {
+          return Effect.fail(
+            new HttpClientError.HttpClientError({
+              reason: new HttpClientError.TransportError({
+                request,
+                cause: (route as { readonly transportError: unknown }).transportError,
+              }),
+            }),
+          );
+        }
         const response =
           route === undefined
             ? new Response("Not Found", { status: 404 })
@@ -65,6 +76,7 @@ const probe = (
   config: Partial<InferenceServerConfig> = {},
   seen: Array<{ url: string; auth: string | undefined }> = [],
   later: ReadonlyArray<Routes> = [],
+  platform: NodeJS.Platform = "linux",
 ) => {
   const live: Record<string, Route> = { ...routes };
   return Effect.gen(function* () {
@@ -76,6 +88,7 @@ const probe = (
     }
     return snapshots.find((snapshot) => snapshot.id === rtx);
   }).pipe(
+    Effect.provideService(HostProcess.Platform, platform),
     Effect.provide([
       ServerSettings.layerTest({
         inferenceServers: {
@@ -440,7 +453,138 @@ describe("InferenceServerRegistry probes", () => {
       yield* TestClock.adjust("1 minute");
       const snapshot = yield* Fiber.join(fiber);
       expect(snapshot?.status).toBe("unreachable");
+      expect(snapshot?.message).toBe("The server did not answer in time.");
     }),
+  );
+
+  it.effect("preserves the generic unreachable message when no error code is present", () =>
+    Effect.gen(function* () {
+      const snapshot = yield* probe({ [`${HOST}/v1/models`]: "unreachable" });
+      expect(snapshot?.status).toBe("unreachable");
+      expect(snapshot?.message).toBe("Could not connect to the server.");
+    }),
+  );
+
+  it.effect.each([
+    [
+      "untrusted private CA certificate",
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("self signed certificate in certificate chain"), {
+          code: "SELF_SIGNED_CERT_IN_CHAIN",
+        }),
+      }),
+      "linux",
+      "error",
+      ["SELF_SIGNED_CERT_IN_CHAIN", "NODE_EXTRA_CA_CERTS"],
+    ],
+    [
+      "expired TLS certificate",
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("certificate has expired"), {
+          code: "CERT_HAS_EXPIRED",
+        }),
+      }),
+      "linux",
+      "error",
+      ["CERT_HAS_EXPIRED"],
+    ],
+    [
+      "TLS protocol mismatch",
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("wrong version number"), {
+          code: "ERR_SSL_WRONG_VERSION_NUMBER",
+        }),
+      }),
+      "linux",
+      "error",
+      ["ERR_SSL_WRONG_VERSION_NUMBER", "http://"],
+    ],
+    [
+      "EHOSTUNREACH on macOS",
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("connect EHOSTUNREACH 192.0.2.10:8080"), {
+          code: "EHOSTUNREACH",
+        }),
+      }),
+      "darwin",
+      "unreachable",
+      ["EHOSTUNREACH", "Local Network"],
+    ],
+    [
+      "EHOSTUNREACH on Linux",
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("connect EHOSTUNREACH 192.0.2.10:8080"), {
+          code: "EHOSTUNREACH",
+        }),
+      }),
+      "linux",
+      "unreachable",
+      ["EHOSTUNREACH", "reachable network"],
+    ],
+    [
+      "ECONNREFUSED inside AggregateError",
+      new TypeError("fetch failed", {
+        cause: new AggregateError(
+          [
+            Object.assign(new Error("connect ECONNREFUSED ::1:8080"), { code: "ECONNREFUSED" }),
+            Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8080"), {
+              code: "ECONNREFUSED",
+            }),
+          ],
+          "All connection attempts failed",
+        ),
+      }),
+      "linux",
+      "unreachable",
+      ["ECONNREFUSED"],
+    ],
+    [
+      "ENOTFOUND DNS failure",
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("getaddrinfo ENOTFOUND missing.test"), {
+          code: "ENOTFOUND",
+        }),
+      }),
+      "linux",
+      "unreachable",
+      ["ENOTFOUND"],
+    ],
+    [
+      "UND_ERR_SOCKET connection reset",
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }),
+      }),
+      "linux",
+      "unreachable",
+      ["UND_ERR_SOCKET"],
+    ],
+    [
+      "UND_ERR_CONNECT_TIMEOUT",
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("Connect Timeout Error"), {
+          code: "UND_ERR_CONNECT_TIMEOUT",
+        }),
+      }),
+      "linux",
+      "unreachable",
+      ["did not answer in time"],
+    ],
+  ] as const)(
+    "classifies %s into an actionable status and message",
+    ([, transportError, platform, expectedStatus, expectedSubstrings]) =>
+      Effect.gen(function* () {
+        const snapshot = yield* probe(
+          { [`${HOST}/v1/models`]: { transportError } },
+          {},
+          [],
+          [],
+          platform,
+        );
+        expect(snapshot?.status).toBe(expectedStatus);
+        for (const substring of expectedSubstrings) {
+          expect(snapshot?.message).toContain(substring);
+        }
+      }),
   );
 
   it.effect.each([

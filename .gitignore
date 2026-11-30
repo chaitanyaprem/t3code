@@ -57,3 +57,20 @@ node_modules/
 /E2EE_HANDOFF.md
 /docs/handoffs/
 /plan.md
+
+# Local coding-agent state directories.
+.pi/
+.pi-glla/
+.claude/*
+!.claude/skills
+.cursor/*
+!.cursor/.gitignore
+!.cursor/rules/
+.codex/
+.opencode/
+.kiro/
+.grok/
+.antigravity/
+.gemini/
+.omp/
+.muse/

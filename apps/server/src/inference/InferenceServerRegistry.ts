@@ -12,6 +12,7 @@ import {
   type ServerSettings,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -324,9 +325,134 @@ export const PROTOCOL_PATHS: ReadonlyArray<readonly [InferenceApiProtocol, strin
   ["messages", "messages"],
 ];
 
+const UNTRUSTED_CERTIFICATE_CODES = new Set([
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+
+const TLS_MISMATCH_CODES = new Set([
+  "ERR_SSL_WRONG_VERSION_NUMBER",
+  "ERR_SSL_PACKET_LENGTH_TOO_LONG",
+]);
+
+const TIMEOUT_CODES = new Set(["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"]);
+
+const DNS_FAILURE_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME"]);
+
+const CONNECTION_CLOSED_CODES = new Set(["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"]);
+
+const CERTIFICATE_CODE_PATTERN =
+  /CERT|SELF_SIGNED|UNABLE_TO_(GET|VERIFY)|INVALID_(CA|PURPOSE)|PATH_LENGTH_EXCEEDED|HOSTNAME_MISMATCH|^ERR_(TLS|SSL)_/;
+
+/** Extracts a safe system/TLS error code from a nested `HttpClientError` or `AggregateError` cause chain. */
+function extractConnectionErrorCode(error: unknown): string | undefined {
+  const seen = new Set<object>();
+  let fallbackUndiciCode: string | undefined;
+
+  const visit = (value: unknown, depth: number): string | undefined => {
+    if (depth >= 6 || typeof value !== "object" || value === null) return undefined;
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+
+    const record = value as {
+      readonly code?: unknown;
+      readonly reason?: unknown;
+      readonly cause?: unknown;
+      readonly errors?: unknown;
+    };
+    if (typeof record.code === "string" && /^[A-Z0-9_]{1,64}$/.test(record.code)) {
+      if (!record.code.startsWith("UND_ERR_")) return record.code;
+      fallbackUndiciCode ??= record.code;
+    }
+
+    const fromReason = visit(record.reason, depth + 1);
+    if (fromReason !== undefined) return fromReason;
+
+    const fromCause = visit(record.cause, depth + 1);
+    if (fromCause !== undefined) return fromCause;
+
+    if (Array.isArray(record.errors)) {
+      for (const nested of record.errors) {
+        const fromNested = visit(nested, depth + 1);
+        if (fromNested !== undefined) return fromNested;
+      }
+    }
+    return undefined;
+  };
+
+  return visit(error, 0) ?? fallbackUndiciCode;
+}
+
+function classifyConnectionFailure(input: {
+  readonly timedOut: boolean;
+  readonly code?: string | undefined;
+  readonly platform: NodeJS.Platform;
+}): { readonly status: "unreachable" | "error"; readonly message: string } {
+  const { timedOut, code, platform } = input;
+  if (timedOut || (code !== undefined && TIMEOUT_CODES.has(code))) {
+    return { status: "unreachable", message: "The server did not answer in time." };
+  }
+  if (code === undefined) {
+    return { status: "unreachable", message: "Could not connect to the server." };
+  }
+  if (UNTRUSTED_CERTIFICATE_CODES.has(code)) {
+    return {
+      status: "error",
+      message: `The server's TLS certificate is not trusted (${code}). If it uses a private CA, add that CA to NODE_EXTRA_CA_CERTS.`,
+    };
+  }
+  if (TLS_MISMATCH_CODES.has(code)) {
+    return {
+      status: "error",
+      message: `TLS handshake failed (${code}). Check whether this server uses http:// instead of https://.`,
+    };
+  }
+  if (CERTIFICATE_CODE_PATTERN.test(code)) {
+    return {
+      status: "error",
+      message: `The server's TLS certificate was rejected (${code}).`,
+    };
+  }
+  if (code === "EHOSTUNREACH" || code === "ENETUNREACH") {
+    return {
+      status: "unreachable",
+      message:
+        platform === "darwin"
+          ? `Could not reach the server (${code}). On macOS, check that Local Network access is enabled in System Settings → Privacy & Security → Local Network.`
+          : `Could not reach the server (${code}). Check that the host is on a reachable network.`,
+    };
+  }
+  if (code === "ECONNREFUSED") {
+    return {
+      status: "unreachable",
+      message:
+        "Connection refused (ECONNREFUSED). Check that the server is running and listening on this port.",
+    };
+  }
+  if (DNS_FAILURE_CODES.has(code)) {
+    return {
+      status: "unreachable",
+      message: `Could not resolve the server hostname (${code}). Check the address and DNS settings.`,
+    };
+  }
+  if (CONNECTION_CLOSED_CODES.has(code)) {
+    return {
+      status: "unreachable",
+      message: `The server closed the connection unexpectedly (${code}).`,
+    };
+  }
+  return { status: "unreachable", message: `Could not connect to the server (${code}).` };
+}
+
 type Fetched =
   | { readonly _tag: "Response"; readonly status: number; readonly body: string }
-  | { readonly _tag: "Unreachable"; readonly timedOut: boolean };
+  | {
+      readonly _tag: "Unreachable";
+      readonly timedOut: boolean;
+      readonly code?: string | undefined;
+    };
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -335,6 +461,7 @@ export const make = Effect.gen(function* () {
   const secrets = yield* SecretResolver.SecretResolver;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const imageVerdicts = yield* InferenceImageVerdicts.InferenceImageVerdicts;
+  const hostPlatform = yield* HostProcess.Platform;
   const stateRef = yield* Ref.make<ReadonlyArray<InferenceServerSnapshot>>([]);
   const cacheCounters = yield* Ref.make(new Map<InferenceServerId, PromptCacheCounters>());
   const changes = yield* Effect.acquireRelease(
@@ -362,7 +489,14 @@ export const make = Effect.gen(function* () {
       Effect.map((result) =>
         result._tag === "Some" ? result.value : ({ _tag: "Unreachable", timedOut: true } as const),
       ),
-      Effect.orElseSucceed(() => ({ _tag: "Unreachable", timedOut: false }) as const),
+      Effect.catch((error) => {
+        const code = extractConnectionErrorCode(error);
+        return Effect.succeed({
+          _tag: "Unreachable" as const,
+          timedOut: false,
+          ...(code === undefined ? {} : { code }),
+        });
+      }),
     );
   });
 
@@ -496,13 +630,16 @@ export const make = Effect.gen(function* () {
 
     const listed = yield* fetchText(`${endpoint.base}/models`, key, MODELS_TIMEOUT);
     if (listed._tag === "Unreachable") {
+      const failure = classifyConnectionFailure({
+        timedOut: listed.timedOut,
+        code: listed.code,
+        platform: hostPlatform,
+      });
       return {
         ...base,
-        status: "unreachable",
+        status: failure.status,
         checkedAt,
-        message: listed.timedOut
-          ? "The server did not answer in time."
-          : "Could not connect to the server.",
+        message: failure.message,
       } as const;
     }
     if (listed.status === 401 || listed.status === 403) {
