@@ -69,4 +69,24 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
   if (result.status !== 0)
     throw new Error(`Server compile cache generation failed: ${result.error || result.stderr}`);
   console.log("[server-compile-cache] Prepared server bytecode with packaged Electron");
+
+  if (
+    electronPlatformName === "darwin" &&
+    process.platform === "darwin" &&
+    process.env.CSC_IDENTITY_AUTO_DISCOVERY === "false"
+  ) {
+    const appBundlePath = path.join(appOutDir, `${product}.app`);
+    const signIdentity = process.env.T3CODE_MACOS_LOCAL_SIGN_IDENTITY?.trim() || "-";
+    const signResult = spawnSync(
+      "codesign",
+      ["--force", "--deep", "--sign", signIdentity, "--timestamp=none", appBundlePath],
+      { encoding: "utf8", timeout: 120000 },
+    );
+    if (signResult.status !== 0) {
+      throw new Error(`macOS local codesign failed: ${signResult.error || signResult.stderr}`);
+    }
+    console.log(
+      `[server-compile-cache] Signed macOS app bundle (${signIdentity === "-" ? "ad-hoc" : "local identity"})`,
+    );
+  }
 };
