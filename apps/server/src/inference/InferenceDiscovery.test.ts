@@ -100,6 +100,16 @@ function discover(
             }),
           );
         }
+        if (typeof route === "object" && route !== null && "transportError" in route) {
+          return Effect.fail(
+            new HttpClientError.HttpClientError({
+              reason: new HttpClientError.TransportError({
+                request,
+                cause: (route as { readonly transportError: unknown }).transportError,
+              }),
+            }),
+          );
+        }
         const response =
           typeof route === "number"
             ? new Response("", { status: route })
@@ -248,6 +258,91 @@ describe("InferenceDiscovery", () => {
       ]);
     }),
   );
+
+  it.effect("checks only the typed remote address without scanning local ports", () =>
+    Effect.gen(function* () {
+      const { result, seen, commands } = yield* discover(
+        { baseUrl: "http://192.0.2.10:8000/v1" },
+        {
+          "http://localhost:1337/v1/models": glm,
+          "http://192.0.2.10:8000/v1/models": glm,
+          "http://192.0.2.10:8000/v1/chat/completions": 400,
+        },
+        {},
+        { platform: "darwin", lsof: LSOF_LISTENERS },
+      );
+      expect(commands).toEqual([]);
+      expect(seen.some((request) => request.url.includes("localhost"))).toBe(false);
+      expect(result).toEqual({
+        servers: [
+          {
+            baseUrl: "http://192.0.2.10:8000/v1",
+            status: "ready",
+            engine: "TensorFold",
+            models: [{ id: "GLM-5.3-Flash", servedContextWindow: 702464 }],
+            apiProtocols: ["chat-completions"],
+          },
+        ],
+        searchedListeningPorts: false,
+      });
+    }),
+  );
+
+  it.effect.each([
+    [
+      "EHOSTUNREACH on macOS",
+      {
+        transportError: new TypeError("fetch failed", {
+          cause: Object.assign(new Error("connect EHOSTUNREACH 192.0.2.10:8000"), {
+            code: "EHOSTUNREACH",
+          }),
+        }),
+      },
+      "darwin",
+      ["EHOSTUNREACH", "Local Network"],
+    ],
+    [
+      "SELF_SIGNED_CERT_IN_CHAIN",
+      {
+        transportError: new TypeError("fetch failed", {
+          cause: Object.assign(new Error("self signed certificate in certificate chain"), {
+            code: "SELF_SIGNED_CERT_IN_CHAIN",
+          }),
+        }),
+      },
+      "linux",
+      ["SELF_SIGNED_CERT_IN_CHAIN", "NODE_EXTRA_CA_CERTS"],
+    ],
+    [
+      "ECONNREFUSED",
+      {
+        transportError: new TypeError("fetch failed", {
+          cause: Object.assign(new Error("connect ECONNREFUSED 192.0.2.10:8000"), {
+            code: "ECONNREFUSED",
+          }),
+        }),
+      },
+      "linux",
+      ["ECONNREFUSED"],
+    ],
+    ["HTTP 404", 404, "linux", ["404"]],
+  ] as const)(
+    "surfaces %s when checking a typed address fails",
+    ([, route, platform, expectedSubstrings]) =>
+      Effect.gen(function* () {
+        const { result } = yield* discover(
+          { baseUrl: "http://192.0.2.10:8000/v1" },
+          { "http://192.0.2.10:8000/v1/models": route },
+          {},
+          { platform },
+        );
+        expect(result.servers).toEqual([]);
+        expect(result.searchedListeningPorts).toBe(false);
+        for (const substring of expectedSubstrings) {
+          expect(result.error).toContain(substring);
+        }
+      }),
+  );
 });
 
 describe("discoveryCandidates", () => {
@@ -255,6 +350,49 @@ describe("discoveryCandidates", () => {
     [rtx, "http://rtx:8888/v1"],
     [spark1, "http://spark1:8888/v1"],
   ] as const;
+
+  it("checks only the typed explicit-port address and preserves matching registered id", () => {
+    expect(
+      InferenceDiscovery.discoveryCandidates({
+        baseUrl: "http://192.0.2.10:8000/v1",
+        registered,
+        listeningPorts: [8030],
+        hostname: "rtx",
+      }),
+    ).toEqual([{ base: "http://192.0.2.10:8000/v1" }]);
+
+    expect(
+      InferenceDiscovery.discoveryCandidates({
+        baseUrl: "http://spark1:8888/v1",
+        registered,
+        listeningPorts: [8030],
+        hostname: "rtx",
+      }),
+    ).toEqual([{ base: "http://spark1:8888/v1", registeredServerId: spark1 }]);
+  });
+
+  it("checks well-known ports on the typed host when http omits a port, without probing localhost", () => {
+    expect(
+      InferenceDiscovery.discoveryCandidates({
+        baseUrl: "http://192.0.2.10/v1",
+        registered,
+        listeningPorts: [8030],
+        hostname: "rtx",
+      }).map((candidate) => candidate.base),
+    ).toEqual([
+      "http://192.0.2.10/v1",
+      ...InferenceDiscovery.WELL_KNOWN_PORTS.map((port) => `http://192.0.2.10:${port}/v1`),
+    ]);
+
+    expect(
+      InferenceDiscovery.discoveryCandidates({
+        baseUrl: "https://models.test/v1",
+        registered,
+        listeningPorts: [8030],
+        hostname: "rtx",
+      }).map((candidate) => candidate.base),
+    ).toEqual(["https://models.test/v1"]);
+  });
 
   it("searches a remote host by its saved and well-known ports only", () => {
     expect(

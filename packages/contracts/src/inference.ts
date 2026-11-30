@@ -140,7 +140,7 @@ export type InferenceDiscoveredServer = typeof InferenceDiscoveredServer.Type;
 export const InferenceDiscoveryInput = Schema.Struct({
   /** Search only this host, as repairing one server does. */
   host: Schema.optional(TrimmedNonEmptyString),
-  /** An address the user typed, checked as well. */
+  /** Check only this typed address (and well-known ports on its host when an http:// URL omits a port). */
   baseUrl: Schema.optional(TrimmedNonEmptyString),
 });
 export type InferenceDiscoveryInput = typeof InferenceDiscoveryInput.Type;
@@ -149,6 +149,8 @@ export const InferenceDiscoveryResult = Schema.Struct({
   servers: Schema.Array(InferenceDiscoveredServer),
   /** Whether the environment's own listening ports were searched, not just well-known ones. */
   searchedListeningPorts: Schema.Boolean,
+  /** Why checking a typed `baseUrl` found nothing, when a specific failure occurred. */
+  error: Schema.optional(TrimmedNonEmptyString),
 });
 export type InferenceDiscoveryResult = typeof InferenceDiscoveryResult.Type;
 

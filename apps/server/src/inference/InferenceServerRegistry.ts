@@ -347,7 +347,7 @@ const CERTIFICATE_CODE_PATTERN =
   /CERT|SELF_SIGNED|UNABLE_TO_(GET|VERIFY)|INVALID_(CA|PURPOSE)|PATH_LENGTH_EXCEEDED|HOSTNAME_MISMATCH|^ERR_(TLS|SSL)_/;
 
 /** Extracts a safe system/TLS error code from a nested `HttpClientError` or `AggregateError` cause chain. */
-function extractConnectionErrorCode(error: unknown): string | undefined {
+export function extractConnectionErrorCode(error: unknown): string | undefined {
   const seen = new Set<object>();
   let fallbackUndiciCode: string | undefined;
 
@@ -385,7 +385,7 @@ function extractConnectionErrorCode(error: unknown): string | undefined {
   return visit(error, 0) ?? fallbackUndiciCode;
 }
 
-function classifyConnectionFailure(input: {
+export function classifyConnectionFailure(input: {
   readonly timedOut: boolean;
   readonly code?: string | undefined;
   readonly platform: NodeJS.Platform;

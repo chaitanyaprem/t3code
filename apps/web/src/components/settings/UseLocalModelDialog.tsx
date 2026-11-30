@@ -6,6 +6,8 @@ import type {
   ServerProvider,
 } from "@t3tools/contracts";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { msg, T, useGT, Var } from "gt-react";
+import { m } from "../../i18n/messages";
 import {
   type AtomCommandResult,
   runAtomCommand,
@@ -46,9 +48,13 @@ import {
 const NO_PROVIDERS: ReadonlyArray<ServerProvider> = [];
 
 type Search =
-  | { readonly status: "searching" }
-  | { readonly status: "done"; readonly result: InferenceDiscoveryResult }
-  | { readonly status: "failed"; readonly message: string };
+  | { readonly status: "searching"; readonly checkedAddress?: string }
+  | {
+      readonly status: "done";
+      readonly result: InferenceDiscoveryResult;
+      readonly checkedAddress?: string;
+    }
+  | { readonly status: "failed"; readonly message: string; readonly checkedAddress?: string };
 
 type Progress =
   | { readonly step: "choose" }
@@ -65,13 +71,24 @@ type Selection = { readonly baseUrl: string; readonly modelId: string };
 
 const failureMessage = (result: Parameters<typeof squashAtomCommandFailure>[0]) => {
   const error = squashAtomCommandFailure(result);
-  return error instanceof Error ? error.message : "The request failed.";
+  return error instanceof Error ? error.message : m(msg("The request failed."));
 };
 
-const searchFromResult = (result: AtomCommandResult<InferenceDiscoveryResult, unknown>): Search =>
+const searchFromResult = (
+  result: AtomCommandResult<InferenceDiscoveryResult, unknown>,
+  checkedAddress?: string,
+): Search =>
   result._tag === "Failure"
-    ? { status: "failed", message: failureMessage(result) }
-    : { status: "done", result: result.value };
+    ? {
+        status: "failed",
+        message: failureMessage(result),
+        ...(checkedAddress === undefined ? {} : { checkedAddress }),
+      }
+    : {
+        status: "done",
+        result: result.value,
+        ...(checkedAddress === undefined ? {} : { checkedAddress }),
+      };
 
 /** A server already in use comes first, so reopening the dialog does not suggest a switch. */
 function defaultSelection(servers: ReadonlyArray<InferenceDiscoveredServer>): Selection | null {
@@ -96,6 +113,7 @@ export function UseLocalModelDialog({
   readonly machineLabel: string;
   readonly onClose: () => void;
 }) {
+  const gt = useGT();
   const settings = useEnvironmentSettings(environmentId);
   const providers =
     useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? NO_PROVIDERS;
@@ -135,15 +153,19 @@ export function UseLocalModelDialog({
   }, [environmentId, registry]);
 
   const runSearch = async (baseUrl?: string) => {
-    setSearch({ status: "searching" });
+    setSearch({
+      status: "searching",
+      ...(baseUrl === undefined ? {} : { checkedAddress: baseUrl }),
+    });
     const result = await discover({
       environmentId,
       input: baseUrl === undefined ? {} : { baseUrl },
     });
-    setSearch(searchFromResult(result));
+    setSearch(searchFromResult(result, baseUrl));
     const typed =
       result._tag === "Success" && baseUrl !== undefined
-        ? result.value.servers.find((server) => server.baseUrl === baseUrl)
+        ? (result.value.servers.find((server) => server.baseUrl === baseUrl) ??
+          result.value.servers[0])
         : undefined;
     if (typed?.status === "ready" && typed.models[0] !== undefined) {
       setChosen({ baseUrl: typed.baseUrl, modelId: typed.models[0].id });
@@ -185,7 +207,10 @@ export function UseLocalModelDialog({
     modelId: string,
     agentLabel: string,
   ) => {
-    setProgress({ step: "connecting", message: `Loading the models ${agentLabel} lists…` });
+    setProgress({
+      step: "connecting",
+      message: gt("Loading the models {agentLabel} lists…", { agentLabel }),
+    });
     const refreshed = await refreshProviders({
       environmentId,
       input: { instanceId, refreshModels: true },
@@ -197,8 +222,11 @@ export function UseLocalModelDialog({
     if (listed?.installed === false) {
       setProgress({
         step: "incomplete",
-        title: `${agentLabel} is not installed on ${machineLabel}`,
-        message: `${serverName} is saved and linked. Install ${agentLabel}, or pick another agent and try again.`,
+        title: gt("{agentLabel} is not installed on {machineLabel}", { agentLabel, machineLabel }),
+        message: gt(
+          "{serverName} is saved and linked. Install {agentLabel}, or pick another agent and try again.",
+          { serverName, agentLabel },
+        ),
         canRetry: true,
       });
       return;
@@ -207,8 +235,11 @@ export function UseLocalModelDialog({
     if (slug === undefined) {
       setProgress({
         step: "incomplete",
-        title: `${agentLabel} does not list ${modelId} yet`,
-        message: `${agentLabel} is linked to ${serverName}, but its model list has not caught up. Try again in a moment.`,
+        title: gt("{agentLabel} does not list {modelId} yet", { agentLabel, modelId }),
+        message: gt(
+          "{agentLabel} is linked to {serverName}, but its model list has not caught up. Try again in a moment.",
+          { agentLabel, serverName },
+        ),
         canRetry: true,
       });
       return;
@@ -220,7 +251,7 @@ export function UseLocalModelDialog({
     if (saved._tag === "Failure") {
       setProgress({
         step: "incomplete",
-        title: "The default model was not saved",
+        title: gt("The default model was not saved"),
         message: failureMessage(saved),
         canRetry: true,
       });
@@ -229,17 +260,20 @@ export function UseLocalModelDialog({
     setProgress({
       step: "done",
       lines: [
-        `Model server: ${serverName}`,
-        `Agent: ${agentLabel}`,
-        `New threads on ${machineLabel} use ${modelId}`,
+        gt("Model server: {serverName}", { serverName }),
+        gt("Agent: {agentLabel}", { agentLabel }),
+        gt("New threads on {machineLabel} use {modelId}", { machineLabel, modelId }),
       ],
-      note: `Background writing (titles, commit messages, pull request text) uses ${describeBackgroundWriting(settings)}.`,
+      note: gt(
+        "Background writing (titles, commit messages, pull request text) uses {backgroundWriting}.",
+        { backgroundWriting: describeBackgroundWriting(settings) },
+      ),
     });
   };
 
   const connect = async () => {
     if (plan === null || chosenAgent === undefined || selection === null) return;
-    setProgress({ step: "connecting", message: "Saving…" });
+    setProgress({ step: "connecting", message: gt("Saving…") });
     const patch =
       plan.serverConfig === null
         ? {}
@@ -257,14 +291,17 @@ export function UseLocalModelDialog({
       if (saved._tag === "Failure") {
         setProgress({
           step: "incomplete",
-          title: "Nothing was saved",
+          title: gt("Nothing was saved"),
           message: failureMessage(saved),
           canRetry: false,
         });
         return;
       }
     }
-    setProgress({ step: "connecting", message: `Checking ${plan.serverName}…` });
+    setProgress({
+      step: "connecting",
+      message: gt("Checking {serverName}…", { serverName: plan.serverName }),
+    });
     const checked = await refreshServers({ environmentId, input: { id: plan.serverId } });
     const snapshot =
       checked._tag === "Success"
@@ -273,8 +310,8 @@ export function UseLocalModelDialog({
     if (snapshot?.status !== "ready") {
       setProgress({
         step: "incomplete",
-        title: `${plan.serverName} is saved but not ready`,
-        message: snapshot?.message ?? "It did not answer the check. Start it and try again.",
+        title: gt("{serverName} is saved but not ready", { serverName: plan.serverName }),
+        message: snapshot?.message ?? gt("It did not answer the check. Start it and try again."),
         canRetry: true,
       });
       return;
@@ -302,10 +339,14 @@ export function UseLocalModelDialog({
     >
       <DialogPopup className="max-w-xl">
         <DialogHeader>
-          <DialogTitle>Use a local model</DialogTitle>
+          <DialogTitle>
+            <T>Use a local model</T>
+          </DialogTitle>
           <DialogDescription>
-            Find a model server on {machineLabel} (Ollama, LM Studio, llama.cpp, vLLM, SGLang,
-            TensorFold) and run new threads on it. Nothing leaves your hardware.
+            <T>
+              Find a model server on <Var>{machineLabel}</Var> (Ollama, LM Studio, llama.cpp, vLLM,
+              SGLang, TensorFold) and run new threads on it. Nothing leaves your hardware.
+            </T>
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
@@ -337,7 +378,15 @@ export function UseLocalModelDialog({
               <section className="grid gap-2" aria-labelledby="local-model-servers">
                 <div className="flex items-center justify-between gap-2">
                   <h3 id="local-model-servers" className="text-sm font-medium">
-                    Inference servers on {machineLabel}
+                    {search.checkedAddress === undefined ? (
+                      <T>
+                        Inference servers on <Var>{machineLabel}</Var>
+                      </T>
+                    ) : (
+                      <T>
+                        Checked <Var>{search.checkedAddress}</Var>
+                      </T>
+                    )}
                   </h3>
                   <Button
                     size="xs"
@@ -346,7 +395,13 @@ export function UseLocalModelDialog({
                     onClick={() => void runSearch()}
                   >
                     <SearchIcon className="size-3" aria-hidden />
-                    Search again
+                    {search.checkedAddress === undefined ? (
+                      <T>Search again</T>
+                    ) : (
+                      <T>
+                        Search <Var>{machineLabel}</Var>
+                      </T>
+                    )}
                   </Button>
                 </div>
                 {search.status === "searching" ? (
@@ -355,16 +410,45 @@ export function UseLocalModelDialog({
                     role="status"
                   >
                     <Spinner className="size-4" />
-                    Looking for model servers on {machineLabel}…
+                    {search.checkedAddress === undefined ? (
+                      <T>
+                        Looking for model servers on <Var>{machineLabel}</Var>…
+                      </T>
+                    ) : (
+                      <T>
+                        Checking <Var>{search.checkedAddress}</Var>…
+                      </T>
+                    )}
                   </p>
                 ) : search.status === "failed" ? (
                   <p className="text-sm text-destructive">{search.message}</p>
                 ) : servers.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">
-                    No model server answered on {machineLabel}
-                    {search.result.searchedListeningPorts ? "." : " at the usual ports."} Start one,
-                    or enter its address below.
-                  </p>
+                  search.checkedAddress !== undefined ? (
+                    search.result.error !== undefined ? (
+                      <p className="text-sm text-destructive">{search.result.error}</p>
+                    ) : (
+                      <p className="text-sm text-muted-foreground">
+                        <T>
+                          No model server answered at <Var>{search.checkedAddress}</Var>. Check the
+                          address and make sure it is reachable from <Var>{machineLabel}</Var>.
+                        </T>
+                      </p>
+                    )
+                  ) : (
+                    <p className="text-sm text-muted-foreground">
+                      {search.result.searchedListeningPorts ? (
+                        <T>
+                          No model server answered on <Var>{machineLabel}</Var>. Start one, or enter
+                          its address below.
+                        </T>
+                      ) : (
+                        <T>
+                          No model server answered on <Var>{machineLabel}</Var> at the usual ports.
+                          Start one, or enter its address below.
+                        </T>
+                      )}
+                    </p>
+                  )
                 ) : (
                   <RadioGroup
                     aria-labelledby="local-model-servers"
@@ -393,7 +477,9 @@ export function UseLocalModelDialog({
                   </RadioGroup>
                 )}
                 <div className="grid gap-1.5 pt-1">
-                  <Label htmlFor="local-model-address">Or enter its address</Label>
+                  <Label htmlFor="local-model-address">
+                    <T>Or enter its address</T>
+                  </Label>
                   <div className="flex gap-2">
                     <Input
                       id="local-model-address"
@@ -410,7 +496,7 @@ export function UseLocalModelDialog({
                       disabled={address.trim() === "" || search.status === "searching"}
                       onClick={checkAddress}
                     >
-                      Check
+                      <T>Check</T>
                     </Button>
                   </div>
                   {addressError === null ? null : (
@@ -423,7 +509,7 @@ export function UseLocalModelDialog({
               {selectedServer !== undefined ? (
                 <section className="grid gap-2" aria-labelledby="local-model-agent">
                   <h3 id="local-model-agent" className="text-sm font-medium">
-                    Agent
+                    <T>Agent</T>
                   </h3>
                   <RadioGroup
                     aria-labelledby="local-model-agent"
@@ -443,10 +529,14 @@ export function UseLocalModelDialog({
                           <span className="flex items-center gap-1.5 text-sm">
                             {choice.label}
                             {choice.recommended ? (
-                              <Badge variant="success">Recommended</Badge>
+                              <Badge variant="success">
+                                <T>Recommended</T>
+                              </Badge>
                             ) : null}
                             {choice.experimental ? (
-                              <Badge variant="outline">Experimental</Badge>
+                              <Badge variant="outline">
+                                <T>Experimental</T>
+                              </Badge>
                             ) : null}
                           </span>
                           {choice.unavailableReason !== undefined ? (
@@ -455,7 +545,10 @@ export function UseLocalModelDialog({
                             </span>
                           ) : choice.unchecked ? (
                             <span className="text-xs text-muted-foreground">
-                              Not set up on {machineLabel} yet; checked when you connect.
+                              <T>
+                                Not set up on <Var>{machineLabel}</Var> yet; checked when you
+                                connect.
+                              </T>
                             </span>
                           ) : null}
                         </span>
@@ -466,15 +559,45 @@ export function UseLocalModelDialog({
               ) : null}
               {plan !== null && selection !== null && chosenAgent !== undefined ? (
                 <p className="text-xs text-muted-foreground">
-                  On {machineLabel}:{" "}
-                  {plan.serverConfig === null
-                    ? `use the model server ${plan.serverName}`
-                    : `add the model server ${plan.serverName}`}
-                  ,{" "}
-                  {plan.instanceMutation === null
-                    ? `use ${chosenAgent.label}, already linked to it`
-                    : `link ${chosenAgent.label} to it`}
-                  , and make {selection.modelId} the default for new threads.
+                  {plan.serverConfig === null && plan.instanceMutation === null
+                    ? gt(
+                        "On {machineLabel}: use the model server {serverName}, use {agentLabel}, already linked to it, and make {modelId} the default for new threads.",
+                        {
+                          machineLabel,
+                          serverName: plan.serverName,
+                          agentLabel: chosenAgent.label,
+                          modelId: selection.modelId,
+                        },
+                      )
+                    : plan.serverConfig === null
+                      ? gt(
+                          "On {machineLabel}: use the model server {serverName}, link {agentLabel} to it, and make {modelId} the default for new threads.",
+                          {
+                            machineLabel,
+                            serverName: plan.serverName,
+                            agentLabel: chosenAgent.label,
+                            modelId: selection.modelId,
+                          },
+                        )
+                      : plan.instanceMutation === null
+                        ? gt(
+                            "On {machineLabel}: add the model server {serverName}, use {agentLabel}, already linked to it, and make {modelId} the default for new threads.",
+                            {
+                              machineLabel,
+                              serverName: plan.serverName,
+                              agentLabel: chosenAgent.label,
+                              modelId: selection.modelId,
+                            },
+                          )
+                        : gt(
+                            "On {machineLabel}: add the model server {serverName}, link {agentLabel} to it, and make {modelId} the default for new threads.",
+                            {
+                              machineLabel,
+                              serverName: plan.serverName,
+                              agentLabel: chosenAgent.label,
+                              modelId: selection.modelId,
+                            },
+                          )}
                 </p>
               ) : null}
             </div>
@@ -482,20 +605,24 @@ export function UseLocalModelDialog({
         </DialogPanel>
         <DialogFooter variant="bare">
           {progress.step === "done" ? (
-            <Button onClick={onClose}>Done</Button>
+            <Button onClick={onClose}>
+              <T>Done</T>
+            </Button>
           ) : (
             <>
               <Button variant="outline" disabled={busy} onClick={onClose}>
-                Cancel
+                <T>Cancel</T>
               </Button>
               <Button
                 disabled={busy || plan === null || selectedServer?.status !== "ready"}
                 onClick={() => void connect()}
               >
                 {busy ? <Spinner className="size-3.5" /> : <CpuIcon className="size-3.5" />}
-                {progress.step === "incomplete" && progress.canRetry
-                  ? "Try again"
-                  : "Use this model"}
+                {progress.step === "incomplete" && progress.canRetry ? (
+                  <T>Try again</T>
+                ) : (
+                  <T>Use this model</T>
+                )}
               </Button>
             </>
           )}
@@ -518,14 +645,24 @@ function DiscoveredServerOption({
       <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
         <span className="font-mono">{heading}</span>
         {registeredName === undefined ? null : (
-          <Badge variant="outline">Added as {registeredName}</Badge>
+          <Badge variant="outline">
+            <T>
+              Added as <Var>{registeredName}</Var>
+            </T>
+          </Badge>
         )}
-        {server.status === "needs-key" ? <Badge variant="warning">Needs an API key</Badge> : null}
+        {server.status === "needs-key" ? (
+          <Badge variant="warning">
+            <T>Needs an API key</T>
+          </Badge>
+        ) : null}
       </div>
       {server.status === "needs-key" ? (
         <p className="text-xs text-muted-foreground">
-          It answered, but lists its models only with a key. Add it in Settings, Inference, with its
-          key.
+          <T>
+            It answered, but lists its models only with a key. Add it in Settings, Inference, with
+            its key.
+          </T>
         </p>
       ) : (
         server.models.map((model) => (

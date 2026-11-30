@@ -21,7 +21,13 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 import { parseLsofListeningPorts, parseProcNetTcp } from "../preview/PortScanner.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as Settings from "../serverSettings.ts";
-import { PROTOCOL_PATHS, parseBaseUrl, readModelList } from "./InferenceServerRegistry.ts";
+import {
+  PROTOCOL_PATHS,
+  classifyConnectionFailure,
+  extractConnectionErrorCode,
+  parseBaseUrl,
+  readModelList,
+} from "./InferenceServerRegistry.ts";
 
 export class InferenceDiscovery extends Context.Service<
   InferenceDiscovery,
@@ -99,6 +105,27 @@ export function discoveryCandidates(input: {
       ...(fromListener ? { fromListener: true } : {}),
     });
   };
+  if (input.baseUrl !== undefined && input.host === undefined) {
+    const typed = parseBaseUrl(input.baseUrl);
+    if (!("base" in typed)) return [];
+    const registeredByKey = new Map<string, InferenceServerId>();
+    for (const [id, baseUrl] of input.registered) {
+      const endpoint = parseBaseUrl(baseUrl);
+      if (!("base" in endpoint)) continue;
+      const key = endpointKey(endpoint.base, input.hostname);
+      if (key !== undefined && !registeredByKey.has(key)) registeredByKey.set(key, id);
+    }
+    const addTyped = (base: string) => {
+      const key = endpointKey(base, input.hostname);
+      add(base, key === undefined ? undefined : registeredByKey.get(key));
+    };
+    addTyped(typed.base);
+    const parsed = new URL(typed.base);
+    if (parsed.protocol === "http:" && parsed.port === "") {
+      for (const port of WELL_KNOWN_PORTS) addTyped(`http://${parsed.hostname}:${port}/v1`);
+    }
+    return [...candidates.values()];
+  }
   const target = input.host?.toLowerCase();
   const sameHost = (host: string) =>
     target === undefined ||
@@ -198,6 +225,38 @@ export const make = Effect.gen(function* () {
     }),
   );
 
+  const HOST_OR_TLS_ERROR_CODES = new Set([
+    "EHOSTUNREACH",
+    "ENETUNREACH",
+    "ENOTFOUND",
+    "EAI_AGAIN",
+    "EAI_NONAME",
+    "DEPTH_ZERO_SELF_SIGNED_CERT",
+    "SELF_SIGNED_CERT_IN_CHAIN",
+    "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "CERT_HAS_EXPIRED",
+    "ERR_TLS_CERT_ALTNAME_INVALID",
+    "ERR_SSL_WRONG_VERSION_NUMBER",
+    "ERR_SSL_PACKET_LENGTH_TOO_LONG",
+  ]);
+
+  type DiscoveryFetch =
+    | { readonly _tag: "Response"; readonly status: number; readonly body: string | undefined }
+    | {
+        readonly _tag: "Unreachable";
+        readonly timedOut: boolean;
+        readonly code?: string | undefined;
+      };
+
+  type DiscoveryProbeOutcome =
+    | { readonly _tag: "Found"; readonly server: InferenceDiscoveredServer }
+    | {
+        readonly _tag: "Failed";
+        readonly message: string;
+        readonly code?: string | undefined;
+      };
+
   // Untraced: one per candidate port; the discover span covers them. Reading stops at the cap,
   // so an unrelated service answering with a large body cannot fill memory.
   const get = Effect.fnUntraced(function* (url: string) {
@@ -211,15 +270,25 @@ export const make = Effect.gen(function* () {
           }),
           Stream.decodeText(),
           Stream.mkString,
-          Effect.map((body) => ({
+          Effect.map((body): DiscoveryFetch => ({
+            _tag: "Response",
             status: response.status,
             body: read > MAX_BODY_BYTES ? undefined : body,
           })),
         );
       }),
       Effect.timeoutOption(PROBE_TIMEOUT),
-      Effect.map(Option.getOrUndefined),
-      Effect.orElseSucceed(() => undefined),
+      Effect.map((result) =>
+        result._tag === "Some" ? result.value : ({ _tag: "Unreachable", timedOut: true } as const),
+      ),
+      Effect.catch((error) => {
+        const code = extractConnectionErrorCode(error);
+        return Effect.succeed({
+          _tag: "Unreachable" as const,
+          timedOut: false,
+          ...(code === undefined ? {} : { code }),
+        });
+      }),
     );
   });
 
@@ -242,9 +311,22 @@ export const make = Effect.gen(function* () {
       );
   });
 
-  const probe = Effect.fnUntraced(function* (candidate: Candidate) {
+  const probe = Effect.fnUntraced(function* (
+    candidate: Candidate,
+  ): Effect.fn.Return<DiscoveryProbeOutcome | undefined> {
     const listed = yield* get(`${candidate.base}/models`);
-    if (listed === undefined) return undefined;
+    if (listed._tag === "Unreachable") {
+      const failure = classifyConnectionFailure({
+        timedOut: listed.timedOut,
+        code: listed.code,
+        platform: hostPlatform,
+      });
+      return {
+        _tag: "Failed",
+        message: failure.message,
+        ...(listed.code === undefined ? {} : { code: listed.code }),
+      };
+    }
     const common = {
       baseUrl: candidate.base,
       ...(candidate.registeredServerId === undefined
@@ -255,11 +337,36 @@ export const make = Effect.gen(function* () {
       // A model server that wants a key says why in its body. An empty refusal on a port found
       // only by listing listeners is some other service, such as macOS AirPlay on 5000 and 7000.
       if (candidate.fromListener === true && !listed.body) return undefined;
-      return { ...common, status: "needs-key", models: [] } satisfies InferenceDiscoveredServer;
+      return {
+        _tag: "Found",
+        server: { ...common, status: "needs-key", models: [] } satisfies InferenceDiscoveredServer,
+      };
     }
-    if (listed.status < 200 || listed.status >= 300 || listed.body === undefined) return undefined;
+    if (listed.status < 200 || listed.status >= 300) {
+      return {
+        _tag: "Failed",
+        message: `The server answered ${listed.status} when listing models.`,
+      };
+    }
+    if (listed.body === undefined) {
+      return {
+        _tag: "Failed",
+        message: "The server's model list was too large to read.",
+      };
+    }
     const list = readModelList(listed.body);
-    if (list === undefined || list.models.length === 0) return undefined;
+    if (list === undefined) {
+      return {
+        _tag: "Failed",
+        message: "The server's model list is not in the OpenAI format.",
+      };
+    }
+    if (list.models.length === 0) {
+      return {
+        _tag: "Failed",
+        message: "The server answered, but reported no models.",
+      };
+    }
     const protocols = yield* Effect.forEach(
       PROTOCOL_PATHS.filter(([protocol]) => AGENT_PROTOCOLS.includes(protocol)),
       ([protocol, path]) =>
@@ -267,12 +374,15 @@ export const make = Effect.gen(function* () {
       { concurrency: "unbounded" },
     ).pipe(Effect.map((found) => found.flat()));
     return {
-      ...common,
-      status: "ready",
-      models: list.models,
-      ...(list.engine === undefined ? {} : { engine: list.engine }),
-      ...(protocols.length === 0 ? {} : { apiProtocols: protocols }),
-    } satisfies InferenceDiscoveredServer;
+      _tag: "Found",
+      server: {
+        ...common,
+        status: "ready",
+        models: list.models,
+        ...(list.engine === undefined ? {} : { engine: list.engine }),
+        ...(protocols.length === 0 ? {} : { apiProtocols: protocols }),
+      } satisfies InferenceDiscoveredServer,
+    };
   });
 
   const discover = Effect.fn("InferenceDiscovery.discover")(function* (
@@ -285,7 +395,9 @@ export const make = Effect.gen(function* () {
         )
       : [];
     const hostname = NodeOS.hostname();
-    const searchesThisMachine = input.host === undefined || isThisMachine(input.host, hostname);
+    const typedAddressOnly = input.baseUrl !== undefined && input.host === undefined;
+    const searchesThisMachine =
+      !typedAddressOnly && (input.host === undefined || isThisMachine(input.host, hostname));
     const listeners = searchesThisMachine
       ? yield* listeningPorts
       : { searched: false, ports: [] as ReadonlyArray<number> };
@@ -297,13 +409,20 @@ export const make = Effect.gen(function* () {
       hostname,
     });
     const found = yield* Ref.make<ReadonlyArray<InferenceDiscoveredServer>>([]);
+    const failures = yield* Ref.make(
+      new Map<string, { readonly message: string; readonly code?: string | undefined }>(),
+    );
     // A slow host cannot hold the answer back; whatever answered by the deadline is shown.
     yield* Effect.forEach(
       candidates,
       (candidate) =>
         probe(candidate).pipe(
-          Effect.flatMap((server) =>
-            server === undefined ? Effect.void : Ref.update(found, (all) => [...all, server]),
+          Effect.flatMap((outcome) =>
+            outcome === undefined
+              ? Effect.void
+              : outcome._tag === "Found"
+                ? Ref.update(found, (all) => [...all, outcome.server])
+                : Ref.update(failures, (all) => new Map(all).set(candidate.base, outcome)),
           ),
         ),
       { concurrency: 16, discard: true },
@@ -311,7 +430,25 @@ export const make = Effect.gen(function* () {
     const servers = (yield* Ref.get(found)).toSorted(
       (left, right) => rank(left) - rank(right) || left.baseUrl.localeCompare(right.baseUrl),
     );
-    return { servers, searchedListeningPorts: listeners.searched };
+    let error: string | undefined;
+    if (typedAddressOnly && servers.length === 0 && input.baseUrl !== undefined) {
+      if (candidates.length === 0) {
+        const parsed = parseBaseUrl(input.baseUrl);
+        if ("error" in parsed) error = parsed.error;
+      } else {
+        const primary = (yield* Ref.get(failures)).get(candidates[0]!.base);
+        if (candidates.length === 1) {
+          error = primary?.message ?? "The server did not answer in time.";
+        } else if (primary?.code !== undefined && HOST_OR_TLS_ERROR_CODES.has(primary.code)) {
+          error = primary.message;
+        }
+      }
+    }
+    return {
+      servers,
+      searchedListeningPorts: listeners.searched,
+      ...(error === undefined ? {} : { error }),
+    };
   });
 
   return InferenceDiscovery.of({ discover });
