@@ -157,6 +157,49 @@ NodeAssert.deepEqual(fingerprints(NodeTls.getCACertificates("default")), expecte
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("loads SSL_CERT_FILE into live TLS trust and restores baseline when cleared", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const certificatePath = path.join(directory, "ssl-cert-file.pem");
+      const original = NodeTls.getCACertificates("default");
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeTls.setDefaultCACertificates(original)),
+      );
+      const baseline = NodeTls.rootCertificates[0]!;
+      const extra = NodeTls.rootCertificates[1]!;
+      NodeTls.setDefaultCACertificates([baseline]);
+      yield* fs.writeFileString(certificatePath, `${baseline}\n${extra}`);
+      const environment: NodeJS.ProcessEnv = {};
+      const applySnapshot = makeApplyDesktopShellEnvironmentSnapshot(environment, "darwin");
+      const fingerprints = (certificates: ReadonlyArray<string>) =>
+        certificates.map((pem) => new NodeCrypto.X509Certificate(pem).fingerprint256).sort();
+
+      yield* applySnapshot({
+        version: 1,
+        type: "shellEnvironment",
+        platform: "darwin",
+        discovered: true,
+        environment: { SSL_CERT_FILE: certificatePath },
+      });
+      expect(fingerprints(NodeTls.getCACertificates("default"))).toEqual(
+        fingerprints([baseline, extra]),
+      );
+      expect(environment.SSL_CERT_FILE).toBe(certificatePath);
+
+      yield* applySnapshot({
+        version: 1,
+        type: "shellEnvironment",
+        platform: "darwin",
+        discovered: true,
+        environment: { SSL_CERT_FILE: null },
+      });
+      expect(fingerprints(NodeTls.getCACertificates("default"))).toEqual(fingerprints([baseline]));
+      expect(environment.SSL_CERT_FILE).toBeUndefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each([
     { platform: "darwin", discovered: true, applied: true, pending: false },
     { platform: "win32", discovered: true, applied: false, pending: true },

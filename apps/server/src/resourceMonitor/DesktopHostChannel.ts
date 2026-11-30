@@ -225,8 +225,11 @@ export function makeApplyDesktopShellEnvironmentSnapshot(
     message: DesktopShellEnvironmentSnapshot,
   ) {
     if (message.platform !== platform) return;
+    const updatesCaFiles =
+      message.environment.NODE_EXTRA_CA_CERTS !== undefined ||
+      message.environment.SSL_CERT_FILE !== undefined;
     // Node's first default-CA enumeration consults process.env, so capture it before the patch.
-    if (message.environment.NODE_EXTRA_CA_CERTS !== undefined && baseCertificates === undefined) {
+    if (updatesCaFiles && baseCertificates === undefined) {
       // Remove only the startup extras, preserving duplicates from bundled or system trust.
       const extras = [...NodeTls.getCACertificates("extra")];
       baseCertificates = NodeTls.getCACertificates("default").filter((certificate) => {
@@ -237,7 +240,7 @@ export function makeApplyDesktopShellEnvironmentSnapshot(
       });
     }
     applyShellEnvironment(environment, message.environment, platform);
-    if (message.environment.NODE_EXTRA_CA_CERTS !== undefined) {
+    if (updatesCaFiles) {
       yield* Effect.gen(function* () {
         const certificates = baseCertificates;
         // --use-openssl-ca roots are not enumerable; replacing the list would discard them.
@@ -248,16 +251,28 @@ export function makeApplyDesktopShellEnvironmentSnapshot(
           return;
         }
         const fs = yield* FileSystem.FileSystem;
-        const file = message.environment.NODE_EXTRA_CA_CERTS;
-        const bundle = file ? yield* fs.readFileString(file) : undefined;
+        const files = [
+          ...new Set(
+            [environment.NODE_EXTRA_CA_CERTS, environment.SSL_CERT_FILE].filter(
+              (file): file is string => typeof file === "string" && file.length > 0,
+            ),
+          ),
+        ];
+        const extras: Array<string> = [];
+        for (const file of files) {
+          const bundle = yield* fs.readFileString(file);
+          const matched =
+            bundle.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+          if (bundle.trim() && matched.length === 0) {
+            throw new DesktopShellCertificatesUpdateFailed({
+              cause: new Error("No PEM certificates found."),
+            });
+          }
+          extras.push(...matched);
+        }
         yield* Effect.try({
           try: () => {
-            const extras =
-              bundle?.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
-            if (bundle?.trim() && extras.length === 0) {
-              throw new Error("No PEM certificates found.");
-            }
-            NodeTls.setDefaultCACertificates([...certificates, ...extras]);
+            NodeTls.setDefaultCACertificates([...new Set([...certificates, ...extras])]);
           },
           catch: (cause) => new DesktopShellCertificatesUpdateFailed({ cause }),
         });
