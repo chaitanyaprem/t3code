@@ -6,6 +6,8 @@ export interface PiFlavor {
   readonly binaryName: string;
   readonly npmPackageName: string;
   readonly miseTool?: string;
+  /** Args for the CLI's own self-update command (`pi update --self`; OMP has no `--self`). */
+  readonly nativeUpdateArgs: readonly string[];
   readonly probeDirName: string;
   readonly defaultAgentDirSegments: readonly [string, ...string[]];
   readonly usageProvider: UsageProviderKind;
@@ -19,6 +21,7 @@ export const PI_FLAVOR: PiFlavor = {
   binaryName: "pi",
   npmPackageName: "@earendil-works/pi-coding-agent",
   miseTool: "pi",
+  nativeUpdateArgs: ["update", "--self"],
   probeDirName: "pi-status-probe",
   defaultAgentDirSegments: [".pi", "agent"],
   usageProvider: "pi",

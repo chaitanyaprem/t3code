@@ -17,6 +17,7 @@ export const OMP_FLAVOR: PiFlavor = {
   displayName: "OMP",
   binaryName: "omp",
   npmPackageName: "@oh-my-pi/pi-coding-agent",
+  nativeUpdateArgs: ["update"],
   probeDirName: "omp-status-probe",
   defaultAgentDirSegments: [".omp", "agent"],
   usageProvider: "omp",

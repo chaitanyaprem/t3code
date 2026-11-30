@@ -79,7 +79,7 @@ export function createPiDriver(options: {
     provider: flavor.driverKind,
     npmPackageName: flavor.npmPackageName,
     ...(flavor.miseTool ? { mise: { tool: flavor.miseTool } } : {}),
-    nativeUpdate: { args: ["update", "--self"] },
+    nativeUpdate: { args: flavor.nativeUpdateArgs },
   });
   const adapterDriver = createPiAdapterV2Driver({
     flavor,
