@@ -1105,7 +1105,10 @@ function parseOpenCodeMessage(
   return text.length === 0 ? null : { role: "assistant", text, createdAt, model };
 }
 
-/** The first 200 characters of what a process printed, on one line. */
+/**
+ * The first 200 characters of what a process printed, on one line. It is the executable's own
+ * output, for whoever reads the warning, and it is bounded so a flood of it cannot fill the log.
+ */
 function openCodeExcerpt(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > 200 ? `${flat.slice(0, 200)}...` : flat;
@@ -1147,6 +1150,68 @@ function openCodeLookupProblem(
     ? { reason: "its output was not a path" }
     : { reason: "its output was not a path", detail: stdout };
 }
+
+/** A variable of the environment an executable runs with. Windows names ignore case there. */
+function openCodeEnvironmentValue(
+  environment: NodeJS.ProcessEnv,
+  name: string,
+  isWindows: boolean,
+): string | undefined {
+  const exact = environment[name];
+  if (exact !== undefined || !isWindows) return exact;
+  const upper = name.toUpperCase();
+  for (const key of Object.keys(environment)) {
+    if (key.toUpperCase() === upper) return environment[key];
+  }
+  return undefined;
+}
+
+/**
+ * The home directory OpenCode 2 runs with. Its `os.homedir()` reads the environment first: HOME on
+ * POSIX, or USERPROFILE on Windows (not HOMEDRIVE/HOMEPATH). Otherwise it falls back to the
+ * account's home, which is the server's here.
+ */
+function openCodeHomeDirectory(
+  environment: NodeJS.ProcessEnv,
+  homeDirectory: string,
+  isWindows: boolean,
+): string {
+  const name = isWindows ? "USERPROFILE" : "HOME";
+  return openCodeEnvironmentValue(environment, name, isWindows) || homeDirectory;
+}
+
+/**
+ * Where OpenCode 2 keeps the database OPENCODE_DB names, in the environment it runs with, before
+ * checking that the file is there. Null when no file is named: unset, blank, or in memory.
+ */
+export const openCodeNamedDatabasePath = Effect.fn("AgentSessionScanner.openCodeNamedDatabasePath")(
+  function* (environment: NodeJS.ProcessEnv) {
+    const path = yield* Path.Path;
+    const homeDirectory = yield* HostProcess.HomeDirectory;
+    const isWindows = (yield* HostProcess.Platform) === "win32";
+    // The name is taken as it stands: an absolute path as it is, anything else under the data
+    // directory, which is XDG_DATA_HOME as it stands, relative or not, else `.local/share` under
+    // the home the executable runs with. A relative one resolves against the working directory, as
+    // it does for OpenCode. No other variable is read, OPENCODE_DATA_DIR included.
+    const named = openCodeEnvironmentValue(environment, "OPENCODE_DB", isWindows);
+    // An in-memory database has no file to read; preserve spaces in real filenames.
+    if (
+      !named ||
+      named.trim().length === 0 ||
+      named.trim() === ":memory:" ||
+      /[\r\n\0]/.test(named)
+    ) {
+      return null;
+    }
+    const dataHome = openCodeEnvironmentValue(environment, "XDG_DATA_HOME", isWindows);
+    const dataDirectory = path.join(
+      dataHome ||
+        path.join(openCodeHomeDirectory(environment, homeDirectory, isWindows), ".local", "share"),
+      "opencode",
+    );
+    return path.isAbsolute(named) ? named : path.resolve(dataDirectory, named);
+  },
+);
 
 /**
  * Top-level, unarchived sessions as OpenCode 2 keeps them, newest first, up to one past the cap.
@@ -1390,28 +1455,18 @@ export const make = Effect.gen(function* () {
     return `path:${normalizeProjectPathForComparison(realPath)}`;
   });
 
-  // The database OPENCODE_DB names, when that is an existing file. OpenCode takes the name as it
-  // stands: an absolute path as it is, anything else under its XDG data directory. It reads no
-  // other variable for this, OPENCODE_DATA_DIR included.
+  // The database OPENCODE_DB names, when that is an existing file. The executable runs with this
+  // environment, so it is resolved as OpenCode resolves it.
   const openCodeNamedDatabase = Effect.fn("AgentSessionScanner.openCodeNamedDatabase")(function* (
     environment: NodeJS.ProcessEnv,
   ) {
-    const named = environment["OPENCODE_DB"];
-    // An in-memory database has no file to read; preserve spaces in real filenames.
-    if (
-      !named ||
-      named.trim().length === 0 ||
-      named.trim() === ":memory:" ||
-      /[\r\n\0]/.test(named)
-    ) {
-      return null;
-    }
-    const dataHome = environment["XDG_DATA_HOME"]?.trim();
-    const dataDirectory = path.join(
-      dataHome && path.isAbsolute(dataHome) ? dataHome : path.join(homeDir, ".local", "share"),
-      "opencode",
+    // Its services are given here, so none is added to what the scanner's own calls need.
+    const candidate = yield* openCodeNamedDatabasePath(environment).pipe(
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(HostProcess.HomeDirectory, homeDir),
+      Effect.provideService(HostProcess.Platform, platform),
     );
-    const candidate = path.isAbsolute(named) ? named : path.resolve(dataDirectory, named);
+    if (candidate === null) return null;
     const stats = yield* statOption(candidate);
     return Option.isSome(stats) && stats.value.type === "File" ? candidate : null;
   });
