@@ -1663,6 +1663,8 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
       readonly release: Deferred.Deferred<void>;
       readonly reconcileChecked: Deferred.Deferred<void>;
     };
+    readonly failPrompt?: Deferred.Deferred<void>;
+    readonly onCancel?: Effect.Effect<void>;
   },
 ) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -1674,6 +1676,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
   let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
   let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+  let requestElicitation: Parameters<RuntimeService["handleElicitation"]>[0] | undefined;
   const send = (update: EffectAcpSchema.SessionUpdate) =>
     sessionUpdate === undefined
       ? Effect.die("the adapter must handle session updates")
@@ -1724,7 +1727,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
           ...runtime,
           cancel: Effect.sync(() => {
             cancels += 1;
-          }),
+          }).pipe(Effect.andThen(options?.onCancel ?? Effect.void)),
           handleSessionUpdate: (handler) =>
             Effect.sync(() => {
               sessionUpdate = handler;
@@ -1733,6 +1736,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
             Effect.sync(() => {
               requestPermission = handler;
             }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+          handleElicitation: (handler) =>
+            Effect.sync(() => {
+              requestElicitation = handler;
+            }).pipe(Effect.andThen(runtime.handleElicitation(handler))),
           prompt: (payload, promptOptions) =>
             Effect.gen(function* () {
               prompts.push({ prompt: payload.prompt, released: promptOptions?.released });
@@ -1772,6 +1779,13 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
               });
               yield* send(usage);
               if (steering?.holdsFirstPrompt === true) yield* Deferred.await(steered);
+              if (options?.failPrompt !== undefined) {
+                yield* Deferred.await(options.failPrompt);
+                return yield* new EffectAcpErrors.AcpTransportError({
+                  detail: "test prompt failure",
+                  cause: undefined,
+                });
+              }
               return { stopReason: "end_turn" as const };
             }),
         })),
@@ -1961,6 +1975,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
       requestPermission === undefined
         ? Effect.die("the adapter must handle permission requests")
         : requestPermission(...args),
+    requestElicitation: (...args: Parameters<NonNullable<typeof requestElicitation>>) =>
+      requestElicitation === undefined
+        ? Effect.die("the adapter must handle elicitation requests")
+        : requestElicitation(...args),
     cancels: () => cancels,
     prompts,
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
@@ -2156,6 +2174,73 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       );
       assert.lengthOf(offers, 0);
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "releases a pending reply and rejects late requests during failed prompt finalization",
+    () =>
+      Effect.gen(function* () {
+        const failPrompt = yield* Deferred.make<void>();
+        const requestReplied = yield* Deferred.make<void>();
+        const cancelFinished = yield* Deferred.make<void>();
+        let checkLateRequests: Effect.Effect<void> = Effect.die("late requests not configured");
+        const opened = yield* openSessionWithRunningCommand({}, undefined, undefined, {
+          failPrompt,
+          onCancel: Effect.suspend(() => checkLateRequests).pipe(
+            Effect.andThen(Deferred.await(requestReplied)),
+            Effect.andThen(Deferred.succeed(cancelFinished, undefined)),
+          ),
+        });
+        const params = {
+          sessionId: "mock-session-1",
+          toolCall: { toolCallId: "interaction_1", kind: "other", title: "Which port?" },
+          options: [
+            { optionId: "3000", name: "3000", kind: "allow_once" },
+            { optionId: "8080", name: "8080", kind: "allow_once" },
+          ],
+        } satisfies EffectAcpSchema.RequestPermissionRequest;
+        checkLateRequests = Effect.gen(function* () {
+          const permission = yield* opened.requestPermission(
+            { ...params, toolCall: { ...params.toolCall, toolCallId: "write-1", kind: "edit" } },
+            { requestId: "late-permission", method: "session/request_permission" },
+          );
+          assert.deepEqual(permission, { outcome: { outcome: "cancelled" } });
+          const elicitation = yield* opened.requestElicitation(
+            {
+              mode: "form",
+              sessionId: params.sessionId,
+              message: "Which port?",
+              requestedSchema: { type: "object", properties: { port: { type: "string" } } },
+            },
+            { requestId: "late-elicitation", method: "session/elicitation/create" },
+          );
+          assert.deepEqual(elicitation, { action: "cancel" });
+        }).pipe(Effect.orDie);
+        yield* opened.startTurn(1, false);
+        const question = yield* opened
+          .requestPermission(params, {
+            requestId: "question-1",
+            method: "session/request_permission",
+          })
+          .pipe(
+            Effect.tap(() => Deferred.succeed(requestReplied, undefined)),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        yield* opened.until(
+          (event) =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+        );
+        yield* Deferred.succeed(failPrompt, undefined);
+        const terminal = (yield* TestClock.withLive(
+          opened.throughTerminal.pipe(
+            Effect.timeout("3 seconds"),
+            Effect.onError(() => Deferred.succeed(requestReplied, undefined)),
+          ),
+        )).at(-1);
+        assert.equal(terminal?.type === "turn.terminal" && terminal.status, "failed");
+        assert.deepEqual(yield* Fiber.join(question), { outcome: { outcome: "cancelled" } });
+        yield* TestClock.withLive(Deferred.await(cancelFinished).pipe(Effect.timeout("3 seconds")));
+      }).pipe(Effect.provide(layerSession)),
   );
 
   it.effect("keeps an unanswered question open past the command hold bound", () =>

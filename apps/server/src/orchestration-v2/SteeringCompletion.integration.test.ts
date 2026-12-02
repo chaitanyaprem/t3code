@@ -57,7 +57,6 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 
 const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
-const modelSelection = { instanceId, model: "test-model" };
 
 it.effect.each(
   (
@@ -68,6 +67,7 @@ it.effect.each(
       [true, "without native steering"],
       [true, "with interrupting native steering"],
       [true, "settled only"],
+      [true, "with a pending runtime request"],
       [false, "during continuation"],
       ["question", "during delivery"],
     ] as const
@@ -80,6 +80,10 @@ it.effect.each(
   })),
 )("delivers $label when completion wins $timing", ({ mailbox, question, timing }) =>
   Effect.gen(function* () {
+    const pendingRequest = timing === "with a pending runtime request";
+    const driver = ProviderDriverKind.make(pendingRequest ? "antigravity" : "codex");
+    const instanceId = ProviderInstanceId.make(driver);
+    const modelSelection = { instanceId, model: "test-model" };
     const cwd = yield* checkpointWorkspace(`steering-completion-${timing.replaceAll(" ", "-")}`);
     const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
     const started: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
@@ -337,6 +341,39 @@ it.effect.each(
             }
           : {}),
       });
+      if (pendingRequest) {
+        const { providerSessions, providerTurns } =
+          yield* orchestrator.getThreadProjection(threadId);
+        const now = yield* DateTime.now;
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            {
+              id: EventId.make("pending-approval"),
+              type: "runtime-request.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: RuntimeRequestId.make("request:approval"),
+                nodeId: first.rootNodeId,
+                providerTurnId: providerTurns[0]!.id,
+                nativeRequestRef: null,
+                kind: "command",
+                status: "pending",
+                responseCapability: { type: "live", providerSessionId: providerSessions[0]!.id },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+          ],
+        });
+        yield* dispatchSteer;
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(
+          projection.runs.find((run) => run.userMessageId === messageId)?.status,
+          "queued",
+        );
+        return;
+      }
       if (timing !== "before dispatch") yield* dispatchSteer;
       if (timing === "during continuation") {
         const projection = yield* orchestrator.getThreadProjection(threadId);
