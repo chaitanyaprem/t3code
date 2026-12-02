@@ -229,8 +229,9 @@ describe("makeAntigravityUsageProbe", () => {
       let capturedCommand: ChildProcess.Command | undefined;
       const { probe } = yield* makeAntigravityUsageProbe({
         profileDirectory,
+        userHome: "/Users/example",
         authMethod: "oauth-personal",
-        baseEnv: { PATH: "/usr/bin", DISPLAY: ":0" },
+        baseEnv: { PATH: "/usr/bin", DISPLAY: ":0", HOME: "/Users/example" },
         resolveExecutable: Effect.succeed("/usr/local/bin/agy"),
       }).pipe(
         Effect.provideService(
@@ -243,6 +244,13 @@ describe("makeAntigravityUsageProbe", () => {
       );
       const result = yield* probe;
       expect(capturedCommand).toBeDefined();
+      expect(capturedCommand?._tag).toBe("StandardCommand");
+      if (capturedCommand?._tag === "StandardCommand") {
+        expect(capturedCommand.options.env?.HOME).toBe(capturedCommand.options.cwd);
+        expect(capturedCommand.options.env?.HOME).not.toBe("/Users/example");
+        expect(capturedCommand.options.env?.SSH_CONNECTION).toBe("127.0.0.1 0 127.0.0.1 0");
+        expect(capturedCommand.options.env?.DISPLAY).toBeUndefined();
+      }
       expect(result.unavailable).toBeUndefined();
       expect(result.windows.map((window) => window.id)).toEqual([
         "3p-5h",
@@ -255,6 +263,97 @@ describe("makeAntigravityUsageProbe", () => {
         5,
       );
     }).pipe(Effect.scoped, Effect.provide(TestFsLayer)),
+  );
+
+  it.effect(
+    "uses real HOME without SSH_CONNECTION when authenticated via OS keyring (agy >= 1.5.17)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-antigravity-usage-test-",
+        });
+        const cacheDir = path.join(profileDirectory, "antigravity-acp", "cache");
+        yield* fs.makeDirectory(cacheDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(cacheDir, "acp-auth-state.json"),
+          JSON.stringify({ methodId: "oauth-personal" }),
+        );
+
+        let capturedCommand: ChildProcess.Command | undefined;
+        const { probe } = yield* makeAntigravityUsageProbe({
+          profileDirectory,
+          userHome: "/Users/example",
+          authMethod: "oauth-personal",
+          baseEnv: {
+            PATH: "/usr/bin",
+            HOME: "/Users/other",
+            DISPLAY: ":0",
+            SSH_CONNECTION: "10.0.0.1 1234 10.0.0.2 22",
+            SSH_CLIENT: "10.0.0.1 1234 22",
+            SSH_TTY: "/dev/pts/0",
+          },
+          resolveExecutable: Effect.succeed("/usr/local/bin/agy"),
+        }).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            makeMockSpawner((command) => {
+              capturedCommand = command;
+              return { stdout: SAMPLE_CLI_OUTPUT, exitCode: 0 };
+            }),
+          ),
+        );
+        const result = yield* probe;
+        expect(capturedCommand?._tag).toBe("StandardCommand");
+        if (capturedCommand?._tag === "StandardCommand") {
+          expect(capturedCommand.options.env?.HOME).toBe("/Users/example");
+          expect(capturedCommand.options.cwd).not.toBe("/Users/example");
+          expect(capturedCommand.options.env?.SSH_CONNECTION).toBeUndefined();
+          expect(capturedCommand.options.env?.SSH_CLIENT).toBeUndefined();
+          expect(capturedCommand.options.env?.SSH_TTY).toBeUndefined();
+          expect(capturedCommand.options.env?.DISPLAY).toBeUndefined();
+        }
+        expect(result.unavailable).toBeUndefined();
+        expect(result.windows).toHaveLength(4);
+      }).pipe(Effect.scoped, Effect.provide(TestFsLayer)),
+  );
+
+  it.effect(
+    "returns unsupported when cache/acp-auth-state.json records a different auth method",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-antigravity-usage-test-",
+        });
+        const cacheDir = path.join(profileDirectory, "antigravity-acp", "cache");
+        yield* fs.makeDirectory(cacheDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(cacheDir, "acp-auth-state.json"),
+          JSON.stringify({ methodId: "gemini-api-key" }),
+        );
+
+        let spawned = false;
+        const { probe } = yield* makeAntigravityUsageProbe({
+          profileDirectory,
+          authMethod: "oauth-personal",
+          resolveExecutable: Effect.succeed("/usr/local/bin/agy"),
+        }).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            makeMockSpawner(() => {
+              spawned = true;
+              return { stdout: SAMPLE_CLI_OUTPUT, exitCode: 0 };
+            }),
+          ),
+        );
+        const result = yield* probe;
+        expect(spawned).toBe(false);
+        expect(result.unavailable?.reason).toBe("unsupported");
+        expect(result.windows).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(TestFsLayer)),
   );
 
   it.effect("reports expired sign-in when agy prompts for authentication", () =>

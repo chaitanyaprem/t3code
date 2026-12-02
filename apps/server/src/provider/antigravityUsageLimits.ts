@@ -41,6 +41,14 @@ const STRIPPED_ENV_KEYS = new Set([
   "CHROME_CRASHPAD_PIPE_NAME",
 ]);
 
+const SSH_ENV_KEYS = new Set(["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]);
+
+const AcpAuthState = Schema.Struct({
+  methodId: Schema.optional(Schema.String),
+});
+
+const decodeAcpAuthState = Schema.decodeEffect(Schema.fromJsonString(AcpAuthState));
+
 const CliUsageBucket = Schema.Struct({
   id: Schema.NonEmptyString,
   name: Schema.optional(Schema.String),
@@ -168,19 +176,33 @@ export const parseAntigravityCliUsageOutput = (stdout: string, requestedAt: numb
 
 function buildCliUsageEnvironment(input: {
   readonly baseEnv: NodeJS.ProcessEnv;
-  readonly homeDir: string;
+  readonly homeDir: string | undefined;
   readonly platform: NodeJS.Platform;
   readonly authMethod: AntigravitySettings["authMethod"];
+  readonly useFileStorage: boolean;
 }): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(input.baseEnv)) {
-    if (!STRIPPED_ENV_KEYS.has(key.toUpperCase())) environment[key] = value;
+    const upper = key.toUpperCase();
+    if (STRIPPED_ENV_KEYS.has(upper)) continue;
+    if (!input.useFileStorage && SSH_ENV_KEYS.has(upper)) continue;
+    if (
+      input.homeDir !== undefined &&
+      (upper === "HOME" || (input.platform === "win32" && upper === "USERPROFILE"))
+    ) {
+      continue;
+    }
+    environment[key] = value;
   }
   return {
     ...environment,
-    HOME: input.homeDir,
-    ...(input.platform === "win32" ? { USERPROFILE: input.homeDir } : {}),
-    ...(input.authMethod === "oauth-personal"
+    ...(input.homeDir !== undefined
+      ? {
+          HOME: input.homeDir,
+          ...(input.platform === "win32" ? { USERPROFILE: input.homeDir } : {}),
+        }
+      : {}),
+    ...(input.useFileStorage && input.authMethod === "oauth-personal"
       ? { SSH_CONNECTION: input.baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" }
       : {}),
     AGY_CLI_DISABLE_AUTO_UPDATE: "1",
@@ -188,12 +210,13 @@ function buildCliUsageEnvironment(input: {
 }
 
 /**
- * Reads Antigravity subscription usage limits through the official `agy` CLI
- * (`agy --print /usage --output-format json`), without extracting OAuth tokens,
- * touching the OS keyring, or calling undocumented internal Google APIs.
+ * Reads Antigravity usage limits via `agy --print /usage --output-format json`.
+ * Isolates `HOME` + `SSH_CONNECTION` when a profile token file exists; preserves
+ * real `HOME` without `SSH_CONNECTION` when `agy >= 1.5.17` uses the OS keyring.
  */
 export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(function* (input: {
   readonly profileDirectory: string;
+  readonly userHome?: string;
   readonly authMethod: AntigravitySettings["authMethod"];
   readonly resolveExecutable?: Effect.Effect<string | undefined, unknown>;
   readonly baseEnv?: NodeJS.ProcessEnv;
@@ -203,6 +226,14 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
   const acpDirectory = path.join(input.profileDirectory, "antigravity-acp");
+
+  const hasKeyringAuthState = fs
+    .readFileString(path.join(acpDirectory, "cache", "acp-auth-state.json"))
+    .pipe(
+      Effect.flatMap(decodeAcpAuthState),
+      Effect.map((state) => state.methodId === input.authMethod),
+      Effect.orElseSucceed(() => false),
+    );
 
   const read = Effect.gen(function* () {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
@@ -216,11 +247,11 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         message: "Sign in with Google to see Antigravity limits.",
       });
     }
-    if (input.authMethod === "oauth-personal") {
-      const hasSavedToken =
-        (yield* fs.exists(path.join(acpDirectory, "antigravity-oauth-token"))) ||
-        (yield* fs.exists(path.join(acpDirectory, "acp_token.json")));
-      if (!hasSavedToken) {
+    const hasSavedTokenFile =
+      (yield* fs.exists(path.join(acpDirectory, "antigravity-oauth-token"))) ||
+      (yield* fs.exists(path.join(acpDirectory, "acp_token.json")));
+    if (input.authMethod === "oauth-personal" && !hasSavedTokenFile) {
+      if (!(yield* hasKeyringAuthState)) {
         return makeUnavailableUsageLimits({
           checkedAt,
           reason: "unsupported",
@@ -242,29 +273,32 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     const requestedAt = yield* Clock.currentTimeMillis;
     const { stdout, stderr, exitCode } = yield* Effect.scoped(
       Effect.gen(function* () {
-        const homeDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-usage-" });
-        const geminiDir = path.join(homeDir, ".gemini");
-        yield* fs.makeDirectory(geminiDir, { recursive: true, mode: 0o700 });
-        yield* Effect.tryPromise({
-          try: () =>
-            NodeFSP.symlink(
-              acpDirectory,
-              path.join(geminiDir, "antigravity-cli"),
-              platform === "win32" ? "junction" : "dir",
-            ),
-          catch: (cause) => new AntigravityUsageProbeError({ cause }),
-        });
+        const workDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-usage-" });
+        if (hasSavedTokenFile) {
+          const geminiDir = path.join(workDir, ".gemini");
+          yield* fs.makeDirectory(geminiDir, { recursive: true, mode: 0o700 });
+          yield* Effect.tryPromise({
+            try: () =>
+              NodeFSP.symlink(
+                acpDirectory,
+                path.join(geminiDir, "antigravity-cli"),
+                platform === "win32" ? "junction" : "dir",
+              ),
+            catch: (cause) => new AntigravityUsageProbeError({ cause }),
+          });
+        }
         const child = yield* spawner.spawn(
           ChildProcess.make(
             executablePath,
             ["--print", "/usage", "--output-format", "json", "--print-timeout", CLI_PRINT_TIMEOUT],
             {
-              cwd: homeDir,
+              cwd: workDir,
               env: buildCliUsageEnvironment({
                 baseEnv: input.baseEnv ?? process.env,
-                homeDir,
+                homeDir: hasSavedTokenFile ? workDir : input.userHome,
                 platform,
                 authMethod: input.authMethod,
+                useFileStorage: hasSavedTokenFile,
               }),
               extendEnv: false,
               shell: false,
