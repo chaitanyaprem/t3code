@@ -1068,10 +1068,12 @@ function openCodeModelReference(value: unknown): string | null {
 }
 
 // OpenCode 2 keeps a message's kind in its own column, a user message's text in one field and an
-// assistant's in parts. Only text is shown.
+// assistant's in parts: in the message row, or, since OpenCode 2.4, in rows of `session_part`.
+// Only text is shown.
 function parseOpenCodeMessage(
   kind: unknown,
   data: unknown,
+  partTexts: ReadonlyArray<string> = [],
 ): {
   readonly role: "user" | "assistant";
   readonly text: string;
@@ -1093,12 +1095,17 @@ function parseOpenCodeMessage(
     const text = textField(message.text).trim();
     return text.length === 0 ? null : { role: "user", text, createdAt, model };
   }
-  if (type !== "assistant" || !Array.isArray(message.content)) return null;
-  const text = message.content
-    .flatMap((part) => {
-      const block = parseJsonField(part);
-      return block?.type === "text" ? [textField(block.text)] : [];
-    })
+  if (type !== "assistant") return null;
+  // A message's text is in its part rows when it has them, and otherwise in the message row, so a
+  // message that kept both is not shown twice.
+  const texts =
+    partTexts.length > 0
+      ? partTexts
+      : (Array.isArray(message.content) ? message.content : []).flatMap((part) => {
+          const block = parseJsonField(part);
+          return block?.type === "text" ? [textField(block.text)] : [];
+        });
+  const text = texts
     .filter((part) => part.trim().length > 0)
     .join("\n")
     .trim();
@@ -1248,10 +1255,56 @@ function listOpenCodeSessions(databasePath: string): ReadonlyArray<OpenCodeSessi
 }
 
 /**
+ * Prepares a per-message reader for `session_part` text rows within a byte budget. Returns null
+ * when the database has no `session_part` table, as one from before OpenCode 2.4 does not, or when
+ * the session keeps no part rows. Nothing else is caught: a part row that cannot be read is the
+ * database's own failure, and it ends the read rather than dropping a reply in silence.
+ */
+function openCodePartReader(
+  database: NodeSqlite.DatabaseSync,
+  sessionId: string,
+):
+  | ((
+      messageId: string,
+      remainingBytes: number,
+    ) => {
+      readonly texts: ReadonlyArray<string>;
+      readonly bytesRead: number;
+      readonly exceeded: boolean;
+    })
+  | null {
+  const table = database
+    .prepare("SELECT 1 AS kept FROM sqlite_master WHERE type = 'table' AND name = 'session_part'")
+    .get();
+  if (table === undefined) return null;
+  // One indexed probe first, so a session that keeps its parts inline costs nothing more.
+  const kept = database
+    .prepare("SELECT 1 AS kept FROM session_part WHERE session_id = ? LIMIT 1")
+    .get(sessionId);
+  if (kept === undefined) return null;
+  const stmt = database.prepare(
+    "SELECT data, octet_length(data) AS bytes FROM session_part WHERE session_id = ? AND message_id = ? AND type = 'text' ORDER BY ordinal",
+  );
+  return (messageId, remainingBytes) => {
+    const texts: Array<string> = [];
+    let bytesRead = 0;
+    for (const row of stmt.iterate(sessionId, messageId) as Iterable<Record<string, unknown>>) {
+      bytesRead += Number(row.bytes);
+      if (bytesRead > remainingBytes) {
+        return { texts: [], bytesRead, exceeded: true };
+      }
+      const text = textField(parseJsonField(row.data)?.text).trim();
+      if (text.length > 0) texts.push(text);
+    }
+    return { texts, bytesRead, exceeded: false };
+  };
+}
+
+/**
  * A session's visible messages as transcript records, in the shape the Pi parser reads. One read
  * transaction covers the eligibility check and the messages, so a session archived since it was
- * listed is left out. The first message row past `maxBytes` ends the read, and the session is left
- * out rather than imported in part.
+ * listed is left out. The first message or part row past `maxBytes` ends the read, and the session
+ * is left out rather than imported in part.
  */
 export function readOpenCodeSession(
   databasePath: string,
@@ -1284,9 +1337,10 @@ export function readOpenCodeSession(
       // gigabytes of tool output that is never shown, and reading it whole would take the server
       // down with it. Past any limit only part of the history is left, and it must not pass as
       // the whole.
+      const readParts = openCodePartReader(database, sessionId);
       const rows = database
         .prepare(
-          "SELECT type, data, octet_length(data) AS bytes FROM session_message WHERE session_id = ? ORDER BY seq LIMIT ?",
+          "SELECT id, type, data, octet_length(data) AS bytes FROM session_message WHERE session_id = ? ORDER BY seq LIMIT ?",
         )
         .iterate(sessionId, MAX_IMPORT_RECORDS + 1);
       const messages: Array<DecodedTranscriptRecord> = [];
@@ -1302,7 +1356,18 @@ export function readOpenCodeSession(
           partial = true;
           break;
         }
-        const message = parseOpenCodeMessage(row.type, row.data);
+        const partResult =
+          readParts === null || row.type !== "assistant"
+            ? null
+            : readParts(textField(row.id), maxBytes - bytesRead);
+        if (partResult !== null) {
+          bytesRead += partResult.bytesRead;
+          if (partResult.exceeded) {
+            partial = true;
+            break;
+          }
+        }
+        const message = parseOpenCodeMessage(row.type, row.data, partResult?.texts);
         if (message === null) continue;
         // The transcript reader's accounting: two bytes per UTF-16 code unit, plus a little for
         // the record. Counting characters would let twice the budget in.

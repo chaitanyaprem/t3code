@@ -4620,6 +4620,53 @@ describe("parseAgentSessionTranscript", () => {
     },
   );
 
+  // OpenCode writes an assistant's parts to rows of their own; a database from before them has no
+  // such table.
+  const writeOpenCodeParts = Effect.fn("AgentSessionScanner.test.writeOpenCodeParts")(
+    function* (input: {
+      readonly dataHome: string;
+      readonly parts: ReadonlyArray<{
+        readonly messageId: string;
+        readonly sessionId: string;
+        readonly ordinal: number;
+        readonly type: string;
+        readonly callId?: string | null;
+        readonly at: number;
+        readonly data: unknown;
+      }>;
+    }) {
+      const path = yield* Path.Path;
+      yield* Effect.sync(() => {
+        const database = new NodeSqlite.DatabaseSync(
+          path.join(input.dataHome, "opencode", "opencode.db"),
+        );
+        try {
+          database.exec(
+            `CREATE TABLE IF NOT EXISTS session_part (message_id TEXT, session_id TEXT, ordinal INTEGER,
+               type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)`,
+          );
+          database.exec("BEGIN");
+          const part = database.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+          for (const entry of input.parts) {
+            part.run(
+              entry.messageId,
+              entry.sessionId,
+              entry.ordinal,
+              entry.type,
+              entry.callId ?? null,
+              entry.at,
+              entry.at,
+              JSON.stringify(entry.data),
+            );
+          }
+          database.exec("COMMIT");
+        } finally {
+          database.close();
+        }
+      });
+    },
+  );
+
   const openCodeInstanceWith = (
     dataHome: string,
     variables: ReadonlyArray<readonly [name: string, value: string]>,
@@ -5024,6 +5071,336 @@ describe("parseAgentSessionTranscript", () => {
         });
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "reads an assistant's text from session_part when OpenCode keeps its parts in rows",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const workspace = yield* makeTempDir("t3code-workspace-");
+        const dataHome = yield* makeTempDir("t3code-opencode-home-");
+        const at = nowMs - 60 * 60 * 1000;
+        yield* writeOpenCodeDatabase({
+          dataHome,
+          sessions: [
+            {
+              id: "ses_recent",
+              directory: workspace,
+              timeUpdated: at,
+              messages: [
+                { type: "user", data: { time: { created: at }, text: "Plan the change" } },
+                // An empty envelope: OpenCode 2.4 writes an assistant's parts to their own rows.
+                { type: "assistant", data: { time: { created: at }, content: [] } },
+              ],
+            },
+          ],
+        });
+        yield* writeOpenCodeParts({
+          dataHome,
+          parts: [
+            {
+              messageId: "ses_recent-1",
+              sessionId: "ses_recent",
+              ordinal: 0,
+              type: "reasoning",
+              at,
+              data: { type: "reasoning", text: "Hidden reasoning" },
+            },
+            {
+              messageId: "ses_recent-1",
+              sessionId: "ses_recent",
+              ordinal: 1,
+              type: "text",
+              at,
+              data: { type: "text", text: "Answer from part rows" },
+            },
+          ],
+        });
+        const threads = yield* runRecentThreads({
+          claudeHomePath,
+          codexHomePath,
+          workspaceRoot: workspace,
+          providerInstances: openCodeInstance(dataHome),
+        });
+        expect(threads[0]?.messages.map((message) => message.text)).toEqual([
+          "Plan the change",
+          "Answer from part rows",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "takes only rows typed text, in order, and still reads a session that keeps its text in the message row",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const workspace = yield* makeTempDir("t3code-workspace-");
+        const dataHome = yield* makeTempDir("t3code-opencode-home-");
+        const at = nowMs - 60 * 60 * 1000;
+        yield* writeOpenCodeDatabase({
+          dataHome,
+          sessions: [
+            {
+              id: "ses_parts",
+              directory: workspace,
+              timeUpdated: at,
+              messages: [
+                { type: "user", data: { time: { created: at }, text: "Ask" } },
+                { type: "assistant", data: { time: { created: at }, content: [] } },
+              ],
+            },
+            {
+              // The same database holds a session that kept its reply in the message row.
+              id: "ses_inline",
+              directory: workspace,
+              timeUpdated: at - 1000,
+              messages: [
+                { type: "user", data: { time: { created: at - 1000 }, text: "Ask inline" } },
+                {
+                  type: "assistant",
+                  data: {
+                    time: { created: at - 1000 },
+                    content: [{ type: "text", text: "Inline reply" }],
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        yield* writeOpenCodeParts({
+          dataHome,
+          parts: [
+            // The kind is the column's, not the row's own: a tool row that says text is not shown.
+            {
+              messageId: "ses_parts-1",
+              sessionId: "ses_parts",
+              ordinal: 0,
+              type: "tool",
+              callId: "call_1",
+              at,
+              data: { type: "text", text: "Tool payload" },
+            },
+            // Written out of order, so only reading by ordinal speaks them in order.
+            {
+              messageId: "ses_parts-1",
+              sessionId: "ses_parts",
+              ordinal: 2,
+              type: "text",
+              at,
+              data: { type: "text", text: "Second part" },
+            },
+            {
+              messageId: "ses_parts-1",
+              sessionId: "ses_parts",
+              ordinal: 1,
+              type: "text",
+              at,
+              data: { type: "text", text: "First part" },
+            },
+          ],
+        });
+        const threads = yield* runRecentThreads({
+          claudeHomePath,
+          codexHomePath,
+          workspaceRoot: workspace,
+          providerInstances: openCodeInstance(dataHome),
+        });
+        expect(threads.map((thread) => thread.messages.map((message) => message.text))).toEqual([
+          ["Ask", "First part\nSecond part"],
+          ["Ask inline", "Inline reply"],
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "shows a message's part rows once, and not again from the message row, when it keeps both",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const workspace = yield* makeTempDir("t3code-workspace-");
+        const dataHome = yield* makeTempDir("t3code-opencode-home-");
+        const at = nowMs - 60 * 60 * 1000;
+        yield* writeOpenCodeDatabase({
+          dataHome,
+          sessions: [
+            {
+              id: "ses_both",
+              directory: workspace,
+              timeUpdated: at,
+              messages: [
+                { type: "user", data: { time: { created: at }, text: "Ask both" } },
+                {
+                  type: "assistant",
+                  data: {
+                    time: { created: at },
+                    content: [{ type: "text", text: "Copy left in the message row" }],
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        yield* writeOpenCodeParts({
+          dataHome,
+          parts: [
+            {
+              messageId: "ses_both-1",
+              sessionId: "ses_both",
+              ordinal: 0,
+              type: "text",
+              at,
+              data: { type: "text", text: "Text in part rows" },
+            },
+          ],
+        });
+        const threads = yield* runRecentThreads({
+          claudeHomePath,
+          codexHomePath,
+          workspaceRoot: workspace,
+          providerInstances: openCodeInstance(dataHome),
+        });
+        expect(threads[0]?.messages.map((message) => message.text)).toEqual([
+          "Ask both",
+          "Text in part rows",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("ends the read instead of dropping replies when session_part cannot be read", () =>
+    Effect.gen(function* () {
+      const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+      yield* TestClock.setTime(nowMs);
+      const workspace = yield* makeTempDir("t3code-workspace-");
+      const dataHome = yield* makeTempDir("t3code-opencode-home-");
+      const at = nowMs - 60 * 60 * 1000;
+      yield* writeOpenCodeDatabase({
+        dataHome,
+        sessions: [
+          {
+            id: "ses_recent",
+            directory: workspace,
+            timeUpdated: at,
+            messages: [
+              { type: "user", data: { time: { created: at }, text: "Plan the change" } },
+              { type: "assistant", data: { time: { created: at }, content: [] } },
+            ],
+          },
+        ],
+      });
+      const db = NodePath.join(dataHome, "opencode", "opencode.db");
+      // Without the table, as in a database from before OpenCode 2.4, the session reads as before.
+      expect(
+        AgentSessionScanner.readOpenCodeSession(db, "ses_recent", 1024 * 1024).session,
+      ).not.toBeNull();
+      // A table that cannot be read as OpenCode keeps it is not the same as no table at all.
+      yield* Effect.sync(() => {
+        const database = new NodeSqlite.DatabaseSync(db);
+        try {
+          database.exec("CREATE TABLE session_part (message_id TEXT)");
+        } finally {
+          database.close();
+        }
+      });
+      expect(() => AgentSessionScanner.readOpenCodeSession(db, "ses_recent", 1024 * 1024)).toThrow(
+        /no such column: session_id/,
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "charges the stored bytes of part rows before accepting a session, and leaves it out past the budget",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const workspace = yield* makeTempDir("t3code-workspace-");
+        const dataHome = yield* makeTempDir("t3code-opencode-home-");
+        const at = nowMs - 60 * 60 * 1000;
+        const rows = [
+          { type: "user", data: { time: { created: at }, text: "Summarize" } },
+          { type: "assistant", data: { time: { created: at }, content: [] } },
+        ];
+        const partData = [
+          { type: "text", text: "First part" },
+          { type: "text", text: "Second part, with a wide character 界" },
+        ];
+        const stored = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
+        yield* writeOpenCodeDatabase({
+          dataHome,
+          sessions: [
+            { id: "ses_budget", directory: workspace, timeUpdated: at, messages: rows },
+            {
+              id: "ses_big",
+              directory: workspace,
+              timeUpdated: at - 1000,
+              messages: [
+                { type: "user", data: { time: { created: at - 1000 }, text: "Large" } },
+                { type: "assistant", data: { time: { created: at - 1000 }, content: [] } },
+              ],
+            },
+          ],
+        });
+        yield* writeOpenCodeParts({
+          dataHome,
+          parts: [
+            ...partData.map((data, ordinal) => ({
+              messageId: "ses_budget-1",
+              sessionId: "ses_budget",
+              ordinal,
+              type: "text",
+              at,
+              data,
+            })),
+            {
+              messageId: "ses_big-1",
+              sessionId: "ses_big",
+              ordinal: 0,
+              type: "text",
+              at,
+              data: { type: "text", text: "A".repeat(1024 * 1024) },
+            },
+          ],
+        });
+        const db = NodePath.join(dataHome, "opencode", "opencode.db");
+        const bytes =
+          rows.reduce((sum, row) => sum + stored(row.data), 0) +
+          partData.reduce((sum, data) => sum + stored(data), 0);
+        // Part rows count like message rows: the session fits at its exact size and not a byte under.
+        const atLimit = AgentSessionScanner.readOpenCodeSession(db, "ses_budget", bytes);
+        expect(atLimit.bytesRead).toBe(bytes);
+        expect(atLimit.session).not.toBeNull();
+        expect(AgentSessionScanner.readOpenCodeSession(db, "ses_budget", bytes - 1)).toEqual({
+          bytesRead: bytes,
+          session: null,
+        });
+        // A part row past what is left ends the read at that row, not after the rest of the parts.
+        const capped = AgentSessionScanner.readOpenCodeSession(db, "ses_big", 512 * 1024);
+        expect(capped.session).toBeNull();
+        expect(capped.bytesRead).toBeLessThan(2 * 1024 * 1024);
+        const threads = yield* runRecentThreads({
+          claudeHomePath,
+          codexHomePath,
+          workspaceRoot: workspace,
+          providerInstances: openCodeInstance(dataHome),
+        });
+        const budget = threads.find((thread) => thread.messages[0]?.text === "Summarize");
+        expect(budget?.messages.map((message) => message.text)).toEqual([
+          "Summarize",
+          "First part\nSecond part, with a wide character 界",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("reads only the database that OPENCODE_DB names", () =>
