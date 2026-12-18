@@ -153,8 +153,8 @@ export interface AntigravityInstallationOptions {
   readonly updateChecksEnabled?: Effect.Effect<boolean>;
   readonly validate?: (
     executable: AntigravityExecutable,
-    expectedVersion: string,
-  ) => Effect.Effect<void, AntigravityInstallationError, Scope.Scope>;
+    expectedVersion: string | undefined,
+  ) => Effect.Effect<string | void, AntigravityInstallationError, Scope.Scope>;
 }
 
 const installationError = (operation: string, detail: string, cause?: unknown) =>
@@ -525,7 +525,11 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     if (executableStatus === "incomplete") return incomplete();
     if (executableStatus === "changed") {
       return {
-        _tag: "repairable" as const,
+        _tag: "changed" as const,
+        directory,
+        recordPath,
+        record,
+        executablePath,
         error: installationError(
           "resolve",
           "The managed Antigravity runtime changed on disk. Reinstall it in Antigravity setup.",
@@ -548,6 +552,73 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
   ) {
     const inspected = yield* inspectRelease(releaseId);
     if (inspected._tag === "repairable") return yield* inspected.error;
+    if (inspected._tag === "changed") {
+      if (platform === "win32") {
+        const first = yield* fs.stat(inspected.executablePath).pipe(Effect.option);
+        if (Option.isSome(first) && first.value.type === "File") {
+          const bytes = Number(first.value.size);
+          if (Number.isSafeInteger(bytes) && bytes > 0) {
+            const validated = yield* validate(
+              {
+                executablePath: inspected.executablePath,
+                source: "managed",
+                version: inspected.record.version,
+                managedVersionDirectory: inspected.directory,
+              },
+              undefined,
+            ).pipe(Effect.scoped, withValidationTimeout, Effect.result);
+            if (validated._tag === "Success") {
+              const second = yield* fs.stat(inspected.executablePath).pipe(Effect.option);
+              if (
+                Option.isSome(second) &&
+                second.value.type === "File" &&
+                Number(second.value.size) === bytes
+              ) {
+                const reported =
+                  typeof validated.success === "string" ? validated.success.trim() : "";
+                const version = /^\d+\.\d+\.\d+$/u.test(reported)
+                  ? reported
+                  : inspected.record.version;
+                const updated: InstalledRelease = {
+                  ...inspected.record,
+                  version,
+                  executable: { ...inspected.record.executable, bytes },
+                };
+                const tempPath = path.join(
+                  inspected.directory,
+                  `.${RELEASE_RECORD}.${yield* random.uuidV4()}.tmp`,
+                );
+                const written = yield* fs
+                  .writeFileString(tempPath, yield* encodeInstalledRelease(updated), {
+                    flag: "wx",
+                    mode: 0o600,
+                  })
+                  .pipe(
+                    Effect.as(true),
+                    Effect.orElseSucceed(() => false),
+                  );
+                if (written) {
+                  const renamed = yield* fs.rename(tempPath, inspected.recordPath).pipe(
+                    Effect.as(true),
+                    Effect.orElseSucceed(() => false),
+                  );
+                  if (renamed) {
+                    return {
+                      executablePath: inspected.executablePath,
+                      source: "managed" as const,
+                      version,
+                      managedVersionDirectory: inspected.directory,
+                    } satisfies AntigravityExecutable;
+                  }
+                }
+                yield* fs.remove(tempPath, { force: true }).pipe(Effect.ignore);
+              }
+            }
+          }
+        }
+      }
+      return yield* inspected.error;
+    }
     return inspected.executable;
   });
 
@@ -751,7 +822,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
   const validate =
     options.validate ??
     Effect.fn("AntigravityInstallation.validate")(
-      function* (executable: AntigravityExecutable, expectedVersion: string) {
+      function* (executable: AntigravityExecutable, expectedVersion: string | undefined) {
         const validationScope = yield* Effect.scope;
         const profileDirectory = yield* Effect.acquireRelease(
           fs.makeTempDirectory({ prefix: "t3-antigravity-validate-" }),
@@ -789,9 +860,12 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
               : spawner,
         });
         const initialized = yield* runtime.initialize();
+        const reportedVersion = initialized.agentInfo?.version;
         if (
           initialized.agentInfo?.name !== "Antigravity ACP Server" ||
-          initialized.agentInfo?.version !== expectedVersion ||
+          typeof reportedVersion !== "string" ||
+          !/^\d+\.\d+\.\d+$/u.test(reportedVersion) ||
+          (expectedVersion !== undefined && reportedVersion !== expectedVersion) ||
           (initialized.protocolVersion !== 1 && initialized.protocolVersion !== 2) ||
           initialized.agentCapabilities?.loadSession !== true ||
           !initialized.agentCapabilities.sessionCapabilities?.resume ||
@@ -803,6 +877,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
             "The downloaded runtime did not identify as the expected Google Antigravity release.",
           );
         }
+        return reportedVersion;
       },
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
