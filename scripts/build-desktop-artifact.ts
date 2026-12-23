@@ -2424,6 +2424,14 @@ export const stageAppleSpeech = Effect.fn("stageAppleSpeech")(function* (input: 
 }) {
   if (input.platform !== "mac") return;
   const path = yield* Path.Path;
+  // Fork build opt-out: Xcode < 26 lacks SpeechTranscriber; ship without the helper (app reports Apple Speech unavailable).
+  if (process.env.M3_SKIP_APPLE_SPEECH === "1") {
+    const fileSystem = yield* FileSystem.FileSystem;
+    yield* fileSystem.makeDirectory(path.join(input.stageResourcesDir, "apple-speech"), {
+      recursive: true,
+    });
+    return;
+  }
   yield* runCommand(
     ChildProcess.make(
       "node",
