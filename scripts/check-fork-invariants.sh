@@ -26,8 +26,8 @@ if [ -n "$files" ]; then echo "Telemetry modules present:"; echo "$files"; bad=1
 
 # Runtime downloads must not come from upstream's releases: they share version numbers with this
 # fork, so `t3 service install` / `t3 update` would silently install upstream T3 Code.
-if ! grep -qE '^const CLI_RELEASE_REPOSITORY = "MiaAI-Lab/m3code";' packages/shared/src/cliRelease.ts; then
-  echo "packages/shared/src/cliRelease.ts: CLI_RELEASE_REPOSITORY must be MiaAI-Lab/m3code"; bad=1
+if ! grep -qE '^const CLI_RELEASE_REPOSITORY = "chaitanyaprem/t3code";' packages/shared/src/cliRelease.ts; then
+  echo "packages/shared/src/cliRelease.ts: CLI_RELEASE_REPOSITORY must be chaitanyaprem/t3code"; bad=1
 fi
 
 exit $bad

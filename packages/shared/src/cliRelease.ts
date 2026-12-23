@@ -5,7 +5,7 @@ import { compareSemverVersions } from "./semver.ts";
 
 // Fork: runtime downloads (`t3 service install`, `t3 update`, SSH fallback) must come from this
 // fork. Upstream's releases share version numbers with ours and would install upstream T3 Code.
-const CLI_RELEASE_REPOSITORY = "MiaAI-Lab/m3code";
+const CLI_RELEASE_REPOSITORY = "chaitanyaprem/t3code";
 export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
