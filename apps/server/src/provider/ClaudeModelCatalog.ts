@@ -175,6 +175,15 @@ function stripClaudeContextWindowSuffix(value: string): string {
   return value.replace(/\[[^\]]*\]$/, "").trim();
 }
 
+/** `claude-opus-5-6` → `Claude Opus 5.6`; anything else → "". */
+function formatClaudeModelName(id: string): string {
+  const match = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(id.replace(/-\d{8}$/, ""));
+  if (!match) return "";
+  const [, family = "", major, minor] = match;
+  const version = minor ? `${major}.${minor}` : major;
+  return `Claude ${family.charAt(0).toUpperCase()}${family.slice(1)} ${version}`;
+}
+
 export function claudeReportedModels(
   catalog: ClaudeModelCatalog,
   customModels: ReadonlyArray<CustomModelSetting>,
@@ -192,15 +201,21 @@ export function claudeReportedModels(
     ),
   );
   const known = new Set([...catalogIds, ...customIds]);
+  const isKnown = (id: string) => {
+    const firstParty = stripClaudeBackendDecoration(id);
+    return [id, firstParty, firstParty.replace(/-\d{8}$/, "")].some((candidate) =>
+      known.has(candidate),
+    );
+  };
   let hasNonCatalogModels = false;
   const models: Array<ServerProviderModel> = [];
   for (const info of reported) {
-    const slug = info.value.trim();
+    const value = info.value.trim();
     // `default` is Claude Code's pointer at its own default model, not a model.
-    if (!slug || slug === "default") continue;
-    const valueId = stripClaudeContextWindowSuffix(slug).toLowerCase();
-    const resolvedId = stripClaudeContextWindowSuffix(info.resolvedModel ?? "").toLowerCase();
-    const ids = [valueId, resolvedId].filter((id) => id.length > 0);
+    if (!value || value === "default") continue;
+    const valueId = stripClaudeContextWindowSuffix(value).toLowerCase();
+    const wireModel = stripClaudeContextWindowSuffix(info.resolvedModel?.trim() ?? "");
+    const resolvedId = wireModel.toLowerCase();
     const gatewayValue = !catalogIds.has(valueId);
     // Claude Code can report family routes from environment settings even on a gateway cache miss.
     const reportsGatewayModel = gatewayValue
@@ -212,12 +227,22 @@ export function claudeReportedModels(
     if (reportsGatewayModel && !CLAUDE_CODE_FAMILY_ALIASES.has(valueId)) {
       hasNonCatalogModels = true;
     }
-    if (ids.some((id) => known.has(id))) continue;
-    for (const id of ids) known.add(id);
+    // When Claude Code names the model a family alias resolves to, that model decides. The
+    // catalog's own copy of the alias can be stale: `opus` listed under Opus 5.5 must not hide
+    // the Opus 5.6 that Claude Code now resolves `opus` to.
+    if (resolvedId ? isKnown(resolvedId) : isKnown(valueId)) continue;
+    // A shadowed alias would resolve back to the catalog's older model when chosen, so the row
+    // carries the concrete id Claude Code resolved it to instead.
+    const aliasShadowed = resolvedId.length > 0 && isKnown(valueId);
+    const slug = aliasShadowed ? wireModel : value;
+    known.add(valueId);
+    if (resolvedId) known.add(resolvedId);
     const efforts = info.supportsEffort ? (info.supportedEffortLevels ?? []) : [];
     models.push({
       slug,
-      name: info.displayName.trim() || slug,
+      name: aliasShadowed
+        ? formatClaudeModelName(stripClaudeBackendDecoration(resolvedId)) || slug
+        : info.displayName.trim() || slug,
       isCustom: false,
       capabilities: {
         optionDescriptors: efforts.length

@@ -4967,6 +4967,72 @@ it.layer(
       ),
     );
 
+    it.effect("adds the model a catalog alias resolves to when the catalog does not know it", () =>
+      Effect.gen(function* () {
+        const status = yield* checkClaudeProviderStatus(
+          defaultClaudeSettings,
+          claudeCapabilities({
+            models: [
+              {
+                value: "default",
+                resolvedModel: "claude-opus-5-6",
+                displayName: "Default",
+                description: "",
+              },
+              // The bundled catalog still lists `opus` as an alias of Opus 5.5.
+              {
+                value: "opus",
+                resolvedModel: "claude-opus-5-6",
+                displayName: "Opus",
+                description: "",
+              },
+              {
+                value: "opus[1m]",
+                resolvedModel: "claude-opus-5-6[1m]",
+                displayName: "Opus (1M context)",
+                description: "",
+                supportsEffort: true,
+                supportedEffortLevels: ["low", "high"],
+              },
+              {
+                value: "sonnet",
+                resolvedModel: "claude-sonnet-5-5",
+                displayName: "Sonnet",
+                description: "",
+              },
+              {
+                value: "haiku",
+                resolvedModel: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                displayName: "Haiku",
+                description: "",
+              },
+              {
+                value: "best",
+                resolvedModel: "claude-opus-5[1m]",
+                displayName: "Best",
+                description: "",
+              },
+            ],
+          }),
+        );
+        const catalogSlugs = new Set(BUNDLED_CLAUDE_MODEL_CATALOG.models.map((m) => m.model.slug));
+        const added = status.models.filter((model) => !catalogSlugs.has(model.slug));
+
+        assert.deepStrictEqual(
+          added.map((model) => [model.slug, model.name, model.isCustom]),
+          [["claude-opus-5-6", "Claude Opus 5.6", false]],
+        );
+      }).pipe(
+        Effect.provide(
+          layerMockSpawner((args) => {
+            const joined = args.join(" ");
+            if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+            throw new Error(`Unexpected args: ${joined}`);
+          }),
+        ),
+      ),
+    );
+
     it.effect("does not let a lazy mise shim install Claude during a status check (#33415)", () =>
       Effect.gen(function* () {
         if ((yield* HostProcess.Platform) === "win32") return;
